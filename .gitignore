@@ -1,0 +1,24 @@
+# whisper.cpp is cloned & built automatically by fa-sub.sh / fa-sub.ps1 (models are hundreds of MB)
+whisper.cpp/
+
+# Model files & partial downloads
+*.bin
+*.part
+
+# Generated subtitles / media used for testing
+*.srt
+*.srt.tmp
+*.wav
+*.mp4
+*.mkv
+*.mov
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
