@@ -36,8 +36,8 @@ chmod +x fa-sub.sh
 Select the TinyASR model to use (downloaded once, then reused):
 
   #   Preset    Size      Status       Notes
-* 1)  fa        ~34 MB    -            Persian only (recommended)
-  2)  en-fa     ~29 MB    -            Persian + English words (mixed / technical talk)
+* 1)  en-fa     ~29 MB    -            Persian + English words (recommended)
+  2)  fa        ~34 MB    -            Persian only
 
   Your choice [1-2] (Enter = 1):
 ```
@@ -52,7 +52,7 @@ Select the TinyASR model to use (downloaded once, then reused):
 ```
 انتخاب در `~/.config/fa-sub/tinyasr-model` (ویندوز: `%APPDATA%\fa-sub\tinyasr-model`) ذخیره می‌شود.
 ترتیب اولویت: `--select-model` ← `-m` ← متغیر `FA_SUB_MODEL` ← انتخاب ذخیره‌شده ← منوی اولین اجرا.
-در محیط غیرتعاملی (اسکریپت/CI) منو نمایش داده نمی‌شود و `fa` استفاده می‌شود.
+در محیط غیرتعاملی (اسکریپت/CI) منو نمایش داده نمی‌شود و `en-fa` استفاده می‌شود.
 
 ### پرچم‌های پرکاربرد
 ```bash
@@ -87,8 +87,8 @@ Select the TinyASR model to use (downloaded once, then reused):
 ## مدل‌های قابل انتخاب (`-m` / `--model`)
 | نام | فایل مدل | حجم دانلود | کاربرد |
 | --- | --- | --- | --- |
-| `fa` (پیشنهادی) | `fa.tzf` | ~34 MB | فارسی خالص، بیشترین دقت برای گفتار فارسی |
-| `en-fa` | `en-fa.tzf` | ~29 MB | فارسی همراه با کلمات انگلیسی (ویدیوهای فنی/تخصصی) |
+| `en-fa` (پیشنهادی) | `en-fa.tzf` | ~29 MB | فارسی همراه با کلمات انگلیسی (سریع‌تر و مناسب ویدیوهای فنی/روزمره) |
+| `fa` | `fa.tzf` | ~34 MB | فارسی خالص |
 
 همچنین می‌توانی مسیر یک فایل `.tzf` محلی را مستقیماً به `-m` بدهی.
 

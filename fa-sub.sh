@@ -34,8 +34,8 @@ your choice is remembered for later runs.
 
 Options:
   -m, --model <name|path>  Use this model for this run only:
-                             fa     (~34 MB, Persian only, recommended)
-                             en-fa  (~29 MB, Persian + English words)
+                             en-fa  (~29 MB, Persian + English, recommended)
+                             fa     (~34 MB, Persian only)
                            or path to a local .tzf model file
       --select-model       Show the model menu again and save a new default
                            (alias: --models)
@@ -135,20 +135,20 @@ RAW_BASE="https://raw.githubusercontent.com/dkaraush/tinyasr/$TINYASR_REV/models
 
 MODEL_URL=""
 MODEL_MIN_BYTES=10000000
-DEFAULT_PRESET="fa"
+DEFAULT_PRESET="en-fa"
 
 file_size() {
   stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0
 }
 
 # Model catalog: preset|file|size label|min bytes (uncompressed)|notes  (order = menu order)
-MODEL_KEYS=(fa en-fa)
+MODEL_KEYS=(en-fa fa)
 model_info() {
   case "$1" in
-    fa|persian)
-      echo "fa|fa.tzf|~34 MB|30000000|Persian only (recommended)" ;;
     en-fa|fa-en|mixed)
-      echo "en-fa|en-fa.tzf|~29 MB|25000000|Persian + English words (mixed / technical talk)" ;;
+      echo "en-fa|en-fa.tzf|~29 MB|25000000|Persian + English words (recommended)" ;;
+    fa|persian)
+      echo "fa|fa.tzf|~34 MB|30000000|Persian only" ;;
     *) return 1 ;;
   esac
 }

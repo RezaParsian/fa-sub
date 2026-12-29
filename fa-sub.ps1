@@ -59,12 +59,12 @@ $RawBase     = "https://raw.githubusercontent.com/dkaraush/tinyasr/$TinyAsrRev/m
 
 $ModelUrl = $null
 $ModelMinBytes = 10000000
-$DefaultPreset = "fa"
+$DefaultPreset = "en-fa"
 
 # Model catalog (order = menu order); MinBytes = uncompressed size floor
 $ModelCatalog = @(
-  [pscustomobject]@{ Preset="fa";    Aliases=@("fa","persian");          File="fa.tzf";    Size="~34 MB"; MinBytes=30000000; Notes="Persian only (recommended)" },
-  [pscustomobject]@{ Preset="en-fa"; Aliases=@("en-fa","fa-en","mixed"); File="en-fa.tzf"; Size="~29 MB"; MinBytes=25000000; Notes="Persian + English words (mixed / technical talk)" }
+  [pscustomobject]@{ Preset="en-fa"; Aliases=@("en-fa","fa-en","mixed"); File="en-fa.tzf"; Size="~29 MB"; MinBytes=25000000; Notes="Persian + English words (recommended)" },
+  [pscustomobject]@{ Preset="fa";    Aliases=@("fa","persian");          File="fa.tzf";    Size="~34 MB"; MinBytes=30000000; Notes="Persian only" }
 )
 function Find-ModelEntry([string]$Name) {
   if (-not $Name) { return $null }
