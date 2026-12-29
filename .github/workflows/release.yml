@@ -16,28 +16,21 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset: fa-sub-linux-x86_64
-            bin: fa-sub
+            targets: x86_64-unknown-linux-gnu
+            pairs: "x86_64-unknown-linux-gnu:fa-sub:fa-sub-linux-x86_64"
           - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: fa-sub-macos-arm64
-            bin: fa-sub
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: fa-sub-macos-x86_64
-            bin: fa-sub
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            pairs: "aarch64-apple-darwin:fa-sub:fa-sub-macos-arm64 x86_64-apple-darwin:fa-sub:fa-sub-macos-x86_64"
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: fa-sub-windows-x86_64.exe
-            bin: fa-sub.exe
+            targets: x86_64-pc-windows-msvc
+            pairs: "x86_64-pc-windows-msvc:fa-sub.exe:fa-sub-windows-x86_64.exe"
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - name: Fetch pinned TinyASR source (sparse)
         shell: bash
         run: |
@@ -48,16 +41,20 @@ jobs:
           git -C tinyasr sparse-checkout set src include
           git -C tinyasr fetch -q --depth 1 --filter=blob:none origin "$REV"
           git -C tinyasr -c advice.detachedHead=false checkout -q --force FETCH_HEAD
-      - name: Build standalone release binary
+      - name: Build standalone release binaries
         shell: bash
         run: |
-          cargo build --release --target ${{ matrix.target }} --manifest-path engine/Cargo.toml
           mkdir -p dist
-          cp "engine/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          for entry in ${{ matrix.pairs }}; do
+            IFS=':' read -r target bin asset <<< "$entry"
+            echo "Building $asset ($target)..."
+            cargo build --release --target "$target" --manifest-path engine/Cargo.toml
+            cp "engine/target/$target/release/$bin" "dist/$asset"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: dist-${{ matrix.os }}
+          path: dist/*
 
   publish:
     needs: build
