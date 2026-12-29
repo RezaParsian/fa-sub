@@ -74,7 +74,7 @@ $ModelsDir = Join-Path $Root "models"
 $TinyAsrRepo = "https://github.com/dkaraush/tinyasr"
 $TinyAsrRev  = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0"
 $RawBase     = "https://raw.githubusercontent.com/dkaraush/tinyasr/$TinyAsrRev/models"
-$ReleaseRepo = if ($env:FA_SUB_RELEASE_REPO) { $env:FA_SUB_RELEASE_REPO } else { "RezaParsian/whisper-fa-kit" }
+$ReleaseRepo = if ($env:FA_SUB_RELEASE_REPO) { $env:FA_SUB_RELEASE_REPO } else { "RezaParsian/fa-sub" }
 
 $ModelUrl = $null
 $ModelMinBytes = 10000000

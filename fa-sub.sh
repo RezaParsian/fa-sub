@@ -149,7 +149,7 @@ MODELS_DIR="$ROOT/models"
 TINYASR_REPO="https://github.com/dkaraush/tinyasr"
 TINYASR_REV="8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0"
 RAW_BASE="https://raw.githubusercontent.com/dkaraush/tinyasr/$TINYASR_REV/models"
-RELEASE_REPO="${FA_SUB_RELEASE_REPO:-RezaParsian/whisper-fa-kit}"
+RELEASE_REPO="${FA_SUB_RELEASE_REPO:-RezaParsian/fa-sub}"
 
 MODEL_URL=""
 MODEL_MIN_BYTES=10000000
