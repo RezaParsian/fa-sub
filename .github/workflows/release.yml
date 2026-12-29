@@ -19,11 +19,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             asset: fa-sub-linux-x86_64
             bin: fa-sub
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: fa-sub-macos-arm64
             bin: fa-sub
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: fa-sub-macos-x86_64
             bin: fa-sub
