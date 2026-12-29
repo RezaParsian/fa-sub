@@ -43,13 +43,13 @@ def to_ms(h: str, m: str, s: str, ms: str) -> int:
     return ((int(h) * 3600 + int(m) * 60 + int(s)) * 1000) + int(ms_padded)
 
 
-def format_ts(ms: int) -> str:
+def format_ts(ms: int, sep: str = ",") -> str:
     if ms < 0:
         ms = 0
     total_s, rem_ms = divmod(ms, 1000)
     h, rem_s = divmod(total_s, 3600)
     m, s = divmod(rem_s, 60)
-    return f"{h:02d}:{m:02d}:{s:02d},{rem_ms:03d}"
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{rem_ms:03d}"
 
 
 def parse_srt(path: Path) -> List[Cue]:
@@ -667,6 +667,24 @@ def write_srt_atomic(cues: List[Cue], out_path: Path) -> None:
     os.replace(tmp_path, out_path)
 
 
+def write_vtt_atomic(cues: List[Cue], out_path: Path) -> None:
+    lines: List[str] = ["WEBVTT\n"]
+    for cue in cues:
+        lines.append(f"{format_ts(cue.start_ms, '.')} --> {format_ts(cue.end_ms, '.')}\n{cue.text}\n")
+    content = "\n".join(lines)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, out_path)
+
+
+def write_txt_atomic(cues: List[Cue], out_path: Path) -> None:
+    text = " ".join(c.text.replace("\n", " ").strip() for c in cues if c.text.strip())
+    content = (text + "\n") if text else ""
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, out_path)
+
+
 # ---------------------------------------------------------------------------
 # CLI entrypoints
 # ---------------------------------------------------------------------------
@@ -722,8 +740,15 @@ def cmd_merge_and_clean(args: argparse.Namespace) -> int:
         glossary_rules=glossary_rules,
     )
     write_srt_atomic(final_cues, Path(args.output))
+    written = [args.output]
+    if args.vtt:
+        write_vtt_atomic(final_cues, Path(args.vtt))
+        written.append(args.vtt)
+    if args.txt:
+        write_txt_atomic(final_cues, Path(args.txt))
+        written.append(args.txt)
     extra = f" (glossary: {len(glossary_rules)} rules)" if glossary_rules else ""
-    print(f"Wrote {len(final_cues)} cues to {args.output}{extra}")
+    print(f"Wrote {len(final_cues)} cues to {', '.join(written)}{extra}")
     return 0
 
 
@@ -749,6 +774,8 @@ def main() -> int:
     p_merge.add_argument("--chunks", default="")
     p_merge.add_argument("--chunks-dir", default="")
     p_merge.add_argument("--output", required=True)
+    p_merge.add_argument("--vtt", default="")
+    p_merge.add_argument("--txt", default="")
     p_merge.add_argument("--max-len", type=int, default=42)
     p_merge.add_argument("--max-lines", type=int, default=1)
     p_merge.add_argument("--rtl", action="store_true")
