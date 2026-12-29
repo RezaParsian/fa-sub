@@ -1,9 +1,18 @@
-# whisper.cpp is cloned & built automatically by fa-sub.sh / fa-sub.ps1 (models are hundreds of MB)
+# TinyASR source (sparse), its models and our engine build are fetched/built by fa-sub.sh / fa-sub.ps1
+tinyasr/
+models/
+engine/target/
+engine/Cargo.lock
+# Old whisper.cpp checkout from the previous version of this kit
 whisper.cpp/
 
 # Model files & partial downloads
+*.tzf
+*.onnx
+*.gz
 *.bin
 *.part
+*.tmp
 
 # Generated subtitles / media used for testing
 *.srt
