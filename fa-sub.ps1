@@ -1,6 +1,7 @@
-# Persian subtitles with whisper.cpp + Silero VAD + chunked resume + Persian SRT cleanup
+# Persian subtitles with TinyASR (on-device, ~35 MB model) + Silero VAD + chunked resume + Persian SRT cleanup
 # Usage: .\fa-sub.ps1 video.mp4   ->   video.srt next to the video
 #        .\fa-sub.ps1 -SelectModel   (pick/download a model and save it as default)
+# Needs: git, ffmpeg (with ffprobe), python, and Rust (cargo, https://rustup.rs) for the one-time engine build.
 param(
   [Parameter(Position=0)][string]$Video = "",
   [string]$Model = "",
@@ -8,11 +9,12 @@ param(
   [string]$Lang = "fa",
   [string]$Output = "",
   [int]$Threads = [Environment]::ProcessorCount,
-  [int]$BeamSize = 2,
+  [int]$BeamSize = 4,
   [int]$MaxLen = 42,
   [int]$MaxLines = 1,
   [int]$ChunkSec = 180,
   [string]$Prompt = "",
+  [switch]$NoBias,
   [switch]$Rtl,
   [switch]$NoVad,
   [switch]$Filter,
@@ -22,40 +24,47 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $Video -and -not $SelectModel) {
-  throw "Usage: .\fa-sub.ps1 <video-or-audio-file> [-Model <preset>] | .\fa-sub.ps1 -SelectModel"
+  throw "Usage: .\fa-sub.ps1 <video-or-audio-file> [-Model fa|en-fa] | .\fa-sub.ps1 -SelectModel"
 }
+if ($NoVad) { Write-Warning "-NoVad is ignored (TinyASR always uses its built-in Silero VAD)." }
 if ($Video) {
   if (-not (Test-Path -LiteralPath $Video)) { throw "File not found: $Video" }
-  $RequiredTools = @("git","cmake","ffmpeg","ffprobe")
+  $RequiredTools = @("git","ffmpeg","ffprobe")
 } else {
-  $RequiredTools = @("git")
+  $RequiredTools = @()
 }
 foreach ($cmd in $RequiredTools) {
   if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "Missing required tool: $cmd - install it first." }
 }
 
 $Python = $null
-foreach ($py in "python3","python") {
+foreach ($py in "python3","python","py") {
   $found = Get-Command $py -ErrorAction SilentlyContinue
   if ($found) { $Python = $found.Source; break }
 }
+if ($Video -and -not $Python) { throw "Missing required tool: python - install it first." }
 
-$Root   = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Wdir   = if ($env:WHISPER_DIR) { $env:WHISPER_DIR } else { Join-Path $Root "whisper.cpp" }
-$Helper = Join-Path $Root "fa_sub_helper.py"
-$HfBase = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
+$Root      = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Helper    = Join-Path $Root "fa_sub_helper.py"
+$Glossary  = Join-Path $Root "glossary.txt"
+$Tdir      = Join-Path $Root "tinyasr"
+$EngineDir = Join-Path $Root "engine"
+$Bin       = Join-Path $EngineDir "target\release\fa-transcribe.exe"
+$ModelsDir = Join-Path $Root "models"
+
+# Pinned TinyASR revision (library + model files must match); bump deliberately.
+$TinyAsrRepo = "https://github.com/dkaraush/tinyasr"
+$TinyAsrRev  = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0"
+$RawBase     = "https://raw.githubusercontent.com/dkaraush/tinyasr/$TinyAsrRev/models"
 
 $ModelUrl = $null
 $ModelMinBytes = 10000000
-$DefaultPreset = "turbo"
+$DefaultPreset = "fa"
 
-# Model catalog (order = menu order)
+# Model catalog (order = menu order); MinBytes = uncompressed size floor
 $ModelCatalog = @(
-  [pscustomobject]@{ Preset="small";    Aliases=@("small","small-q5_1");                                File="ggml-small-q5_1.bin";           Size="~190 MB";  MinBytes=150000000; Notes="Fastest, lowest Persian accuracy" },
-  [pscustomobject]@{ Preset="medium";   Aliases=@("medium","medium-q5_0");                              File="ggml-medium-q5_0.bin";          Size="~540 MB";  MinBytes=480000000; Notes="Good accuracy, slower than turbo" },
-  [pscustomobject]@{ Preset="turbo";    Aliases=@("turbo","large-v3-turbo","large-v3-turbo-q5_0");      File="ggml-large-v3-turbo-q5_0.bin";  Size="~574 MB";  MinBytes=500000000; Notes="Best speed/accuracy balance (recommended)" },
-  [pscustomobject]@{ Preset="turbo-q8"; Aliases=@("turbo-q8","large-v3-turbo-q8_0");                    File="ggml-large-v3-turbo-q8_0.bin";  Size="~874 MB";  MinBytes=800000000; Notes="Slightly more accurate turbo, more RAM" },
-  [pscustomobject]@{ Preset="large";    Aliases=@("large","large-v3","large-v3-q5_0");                 File="ggml-large-v3-q5_0.bin";        Size="~1.08 GB"; MinBytes=950000000; Notes="Highest accuracy, slowest on CPU" }
+  [pscustomobject]@{ Preset="fa";    Aliases=@("fa","persian");          File="fa.tzf";    Size="~34 MB"; MinBytes=30000000; Notes="Persian only (recommended)" },
+  [pscustomobject]@{ Preset="en-fa"; Aliases=@("en-fa","fa-en","mixed"); File="en-fa.tzf"; Size="~29 MB"; MinBytes=25000000; Notes="Persian + English words (mixed / technical talk)" }
 )
 function Find-ModelEntry([string]$Name) {
   if (-not $Name) { return $null }
@@ -64,7 +73,7 @@ function Find-ModelEntry([string]$Name) {
 
 # Remembered model choice (per user, outside the repo)
 $ConfigDir = Join-Path $env:APPDATA "fa-sub"
-$ModelChoiceFile = Join-Path $ConfigDir "model"
+$ModelChoiceFile = Join-Path $ConfigDir "tinyasr-model"
 $SavedPreset = $null
 if (Test-Path -LiteralPath $ModelChoiceFile) {
   $entry = Find-ModelEntry ((Get-Content -LiteralPath $ModelChoiceFile -TotalCount 1) -as [string])
@@ -79,12 +88,12 @@ function Select-ModelInteractive {
   $current = if ($SavedPreset) { $SavedPreset } else { $DefaultPreset }
   $defaultNum = 1
   Write-Host ""
-  Write-Host "Select the Whisper model to use (downloaded once, then reused):"
+  Write-Host "Select the TinyASR model to use (downloaded once, then reused):"
   Write-Host ""
   Write-Host ("  {0,-3} {1,-9} {2,-9} {3,-12} {4}" -f "#", "Preset", "Size", "Status", "Notes")
   for ($i = 0; $i -lt $ModelCatalog.Count; $i++) {
     $m = $ModelCatalog[$i]
-    $p = Join-Path $Wdir ("models\" + $m.File)
+    $p = Join-Path $ModelsDir $m.File
     $status = if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p).Length -ge $m.MinBytes)) { "downloaded" } else { "-" }
     $mark = " "
     if ($m.Preset -eq $current) { $mark = "*"; $defaultNum = $i + 1 }
@@ -110,14 +119,14 @@ function Select-ModelInteractive {
   return $chosen
 }
 
-# Priority: -SelectModel > -Model > $env:WHISPER_MODEL > saved choice > first-run menu > turbo
+# Priority: -SelectModel > -Model > $env:FA_SUB_MODEL > saved choice > first-run menu > fa
 if ($SelectModel) {
   if (-not (Test-Interactive)) { throw "-SelectModel needs an interactive console (or use -Model <preset>)." }
   $Model = Select-ModelInteractive
 } elseif ($Model) {
   # explicit -Model for this run only
-} elseif ($env:WHISPER_MODEL) {
-  $Model = $env:WHISPER_MODEL
+} elseif ($env:FA_SUB_MODEL) {
+  $Model = $env:FA_SUB_MODEL
 } elseif ($SavedPreset) {
   $Model = $SavedPreset
 } elseif (Test-Interactive) {
@@ -128,19 +137,20 @@ if ($SelectModel) {
 
 $ModelEntry = Find-ModelEntry $Model
 if ($ModelEntry) {
-  $ModelPath = Join-Path $Wdir ("models\" + $ModelEntry.File)
-  $ModelUrl  = "$HfBase/$($ModelEntry.File)"
-  $ModelLabel = "{0} ({1})" -f ($ModelEntry.File -replace '^ggml-','' -replace '\.bin$',''), $ModelEntry.Size
+  $ModelPath = Join-Path $ModelsDir $ModelEntry.File
+  $ModelUrl  = "$RawBase/$($ModelEntry.File).gz"
+  $ModelLabel = "{0} ({1})" -f ($ModelEntry.File -replace '\.tzf$',''), $ModelEntry.Size
   $ModelMinBytes = $ModelEntry.MinBytes
 } elseif (Test-Path -LiteralPath $Model) {
   $ModelPath = (Resolve-Path -LiteralPath $Model).Path
   $ModelLabel = Split-Path -Leaf $ModelPath
   $ModelMinBytes = 1000000
 } else {
-  throw "Unknown model preset or missing file: $Model (valid: $(($ModelCatalog | ForEach-Object { $_.Preset }) -join ', '))"
+  throw "Unknown model preset or missing file: $Model (valid: $(($ModelCatalog | ForEach-Object { $_.Preset }) -join ', '), or a .tzf path)"
 }
 
-function Download-Atomic([string]$Url, [string]$Dest, [long]$MinBytes, [string]$Label) {
+# Atomic download of a .gz, unpacked with .NET, so interrupted downloads never corrupt the cache
+function Download-GzAtomic([string]$Url, [string]$Dest, [long]$MinBytes, [string]$Label) {
   if (Test-Path -LiteralPath $Dest) {
     $sz = (Get-Item -LiteralPath $Dest).Length
     if ($sz -ge $MinBytes) { return }
@@ -149,7 +159,8 @@ function Download-Atomic([string]$Url, [string]$Dest, [long]$MinBytes, [string]$
   }
   $dir = Split-Path -Parent $Dest
   if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-  $part = "$Dest.part"
+  $part = "$Dest.gz.part"
+  $tmp  = "$Dest.tmp"
   Write-Host "Downloading $Label (one time)..."
   if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
     & curl.exe -L --fail --retry 3 --retry-delay 2 -C - --progress-bar -o $part $Url
@@ -157,45 +168,77 @@ function Download-Atomic([string]$Url, [string]$Dest, [long]$MinBytes, [string]$
   } else {
     Invoke-WebRequest -Uri $Url -OutFile $part
   }
-  $partSz = (Get-Item -LiteralPath $part).Length
-  if ($partSz -lt $MinBytes) { throw "Download incomplete ($partSz bytes < $MinBytes expected)." }
-  Move-Item -LiteralPath $part -Destination $Dest -Force
+  try {
+    $in  = [System.IO.File]::OpenRead($part)
+    $gz  = New-Object System.IO.Compression.GZipStream($in, [System.IO.Compression.CompressionMode]::Decompress)
+    $out = [System.IO.File]::Create($tmp)
+    $gz.CopyTo($out)
+  } catch {
+    Remove-Item -LiteralPath $part, $tmp -Force -ErrorAction SilentlyContinue
+    throw "Download of $Label is corrupt; please run again."
+  } finally {
+    if ($out) { $out.Dispose() }; if ($gz) { $gz.Dispose() }; if ($in) { $in.Dispose() }
+  }
+  $unpacked = (Get-Item -LiteralPath $tmp).Length
+  if ($unpacked -lt $MinBytes) {
+    Remove-Item -LiteralPath $part, $tmp -Force -ErrorAction SilentlyContinue
+    throw "Download of $Label incomplete ($unpacked bytes < $MinBytes expected)."
+  }
+  Move-Item -LiteralPath $tmp -Destination $Dest -Force
+  Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
 }
 
-if (-not (Test-Path -LiteralPath $Wdir)) {
-  git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git $Wdir
-}
 if ($ModelUrl) {
-  Download-Atomic -Url $ModelUrl -Dest $ModelPath -MinBytes $ModelMinBytes -Label $ModelLabel
+  Download-GzAtomic -Url $ModelUrl -Dest $ModelPath -MinBytes $ModelMinBytes -Label "TinyASR model $ModelLabel"
 }
 if (-not $Video) {
   Write-Host "Model ready: $ModelLabel -> $ModelPath"
   exit 0
 }
 
-$VadModel = $null
-if (-not $NoVad) {
-  $cand1 = Join-Path $Wdir "models\ggml-silero-v6.2.0.bin"
-  $cand2 = Join-Path $Wdir "models\for-tests-silero-v6.2.0-ggml.bin"
-  if ((Test-Path -LiteralPath $cand1) -and ((Get-Item -LiteralPath $cand1).Length -ge 500000)) {
-    $VadModel = $cand1
-  } elseif ((Test-Path -LiteralPath $cand2) -and ((Get-Item -LiteralPath $cand2).Length -ge 500000)) {
-    $VadModel = $cand2
-  } else {
-    $VadModel = $cand1
-    Download-Atomic -Url "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin" -Dest $VadModel -MinBytes 500000 -Label "Silero VAD v6.2.0 (~0.9 MB)"
-  }
+$VadModel = Join-Path $ModelsDir "silero_vad.onnx"
+Download-GzAtomic -Url "$RawBase/silero_vad.onnx.gz" -Dest $VadModel -MinBytes 1500000 -Label "Silero VAD (~2 MB)"
+
+function Get-TinyAsrHead {
+  if (-not (Test-Path -LiteralPath (Join-Path $Tdir ".git"))) { return "" }
+  $h = & git -C $Tdir rev-parse HEAD 2>$null
+  if ($LASTEXITCODE -ne 0) { return "" }
+  return ($h | Out-String).Trim()
 }
 
-$BuildDir = Join-Path $Wdir "build"
-$Bin = Get-ChildItem -Path $BuildDir -Recurse -Filter "whisper-cli.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-$VadBin = Get-ChildItem -Path $BuildDir -Recurse -Filter "whisper-vad-speech-segments.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $Bin -or (-not $NoVad -and -not $VadBin)) {
-  Write-Host "Building whisper-cli..."
-  cmake -S $Wdir -B $BuildDir -DCMAKE_BUILD_TYPE=Release
-  cmake --build $BuildDir --target whisper-cli whisper-vad-speech-segments --config Release -j $Threads
-  $Bin = Get-ChildItem -Path $BuildDir -Recurse -Filter "whisper-cli.exe" | Select-Object -First 1
-  $VadBin = Get-ChildItem -Path $BuildDir -Recurse -Filter "whisper-vad-speech-segments.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+# Sparse, blob-less fetch of the pinned revision: only src/ + include/ (the full repo is ~11 GB)
+function Ensure-TinyAsrSource {
+  if ((Test-Path -LiteralPath (Join-Path $Tdir "src\lib.rs")) -and ((Get-TinyAsrHead) -eq $TinyAsrRev)) { return }
+  Write-Host "Fetching TinyASR source (sparse, pinned $($TinyAsrRev.Substring(0,10)))..."
+  if (-not (Test-Path -LiteralPath $Tdir)) { New-Item -ItemType Directory -Path $Tdir -Force | Out-Null }
+  if (-not (Test-Path -LiteralPath (Join-Path $Tdir ".git"))) {
+    & git -C $Tdir init -q; if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+    & git -C $Tdir remote add origin $TinyAsrRepo
+  }
+  & git -C $Tdir sparse-checkout set src include; if ($LASTEXITCODE -ne 0) { throw "git sparse-checkout failed" }
+  & git -C $Tdir fetch -q --depth 1 --filter=blob:none origin $TinyAsrRev; if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+  & git -C $Tdir -c advice.detachedHead=false checkout -q --force FETCH_HEAD; if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+}
+
+$NeedsBuild = $true
+if (Test-Path -LiteralPath $Bin) {
+  $binTime = (Get-Item -LiteralPath $Bin).LastWriteTimeUtc
+  $srcNewer = @("src\main.rs","Cargo.toml") | Where-Object { (Get-Item -LiteralPath (Join-Path $EngineDir $_)).LastWriteTimeUtc -gt $binTime }
+  $NeedsBuild = [bool]$srcNewer -or ((Get-TinyAsrHead) -ne $TinyAsrRev)
+}
+if ($NeedsBuild) {
+  if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    $cargoHome = Join-Path $env:USERPROFILE ".cargo\bin"
+    if (Test-Path -LiteralPath (Join-Path $cargoHome "cargo.exe")) { $env:PATH = "$cargoHome;$env:PATH" }
+  }
+  if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "Missing required tool: cargo (Rust) - install it once from https://rustup.rs and run again."
+  }
+  Ensure-TinyAsrSource
+  Write-Host "Building TinyASR engine (one time, ~30s)..."
+  & cargo build --release --quiet --manifest-path (Join-Path $EngineDir "Cargo.toml")
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Bin)) { throw "Engine build failed." }
+  (Get-Item -LiteralPath $Bin).LastWriteTimeUtc = [DateTime]::UtcNow
 }
 
 $AbsVideo = (Resolve-Path -LiteralPath $Video).Path
@@ -205,7 +248,12 @@ $Base = [System.IO.Path]::Combine(
 $OutSrt = if ($Output) { $Output } else { "$Base.srt" }
 
 $VidInfo = Get-Item -LiteralPath $AbsVideo
-$KeyRaw = "$AbsVideo|$($VidInfo.Length)|$($VidInfo.LastWriteTimeUtc.Ticks)|$(Split-Path -Leaf $ModelPath)|$Lang|$BeamSize|$(-not $NoVad)|$Filter|$ChunkSec|$Prompt"
+$GlossStamp = "none"
+if (-not $NoBias -and (Test-Path -LiteralPath $Glossary)) {
+  $g = Get-Item -LiteralPath $Glossary
+  $GlossStamp = "$($g.Length):$($g.LastWriteTimeUtc.Ticks)"
+}
+$KeyRaw = "tinyasr:$TinyAsrRev|$AbsVideo|$($VidInfo.Length)|$($VidInfo.LastWriteTimeUtc.Ticks)|$(Split-Path -Leaf $ModelPath)|$Lang|$BeamSize|$Filter|$ChunkSec|$Prompt|$GlossStamp"
 $Sha = [System.Security.Cryptography.SHA256]::Create()
 $HashBytes = $Sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($KeyRaw))
 $CacheKey = ([System.BitConverter]::ToString($HashBytes).Replace("-","").ToLower()).Substring(0,16)
@@ -230,94 +278,93 @@ if (-not (Test-Path -LiteralPath $Wav)) {
   Write-Host "[1/3] Reusing cached audio from previous run."
 }
 
-$Duration = [double](& ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $Wav)
+$Duration = [double]::Parse((& ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $Wav), [Globalization.CultureInfo]::InvariantCulture)
 Write-Host ("      File: {0} ({1:N0}s) | Model: {2} | Threads: {3}" -f (Split-Path -Leaf $AbsVideo), $Duration, $ModelLabel, $Threads)
 
-$WhisperArgs = @(
-  "-m", $ModelPath,
-  "-l", $Lang,
-  "-t", "$Threads",
-  "-bs", "$BeamSize",
-  "-bo", "$BeamSize",
-  "--temperature", "0.0",
-  "--temperature-inc", "0.2",
-  "--entropy-thold", "2.0",
-  "--logprob-thold", "-1.2",
-  "--no-speech-thold", "0.6",
-  "--suppress-nst"
+$AsrArgs = @(
+  "asr",
+  "--model", $ModelPath,
+  "--vad", $VadModel,
+  "--lang", $Lang,
+  "--threads", "$Threads",
+  "--beam", "$BeamSize",
+  "--progress"
 )
-if ($Prompt) {
-  $WhisperArgs += @("--prompt", $Prompt, "--carry-initial-prompt", "--max-context", "64")
-} else {
-  $WhisperArgs += @("--max-context", "0")
-}
-if (-not $NoVad -and $VadModel) {
-  $WhisperArgs += @("--vad", "-vm", $VadModel, "-vt", "0.45", "-vspd", "250", "-vsd", "300", "-vmsd", "15", "-vp", "100")
+if ($Prompt) { $AsrArgs += @("--prompt", $Prompt) }
+if (-not $NoBias -and (Test-Path -LiteralPath $Glossary)) {
+  $ContextFile = Join-Path $CacheDir "context.txt"
+  & $Python $Helper glossary-terms --glossary $Glossary --out $ContextFile | Out-Null
+  if ((Test-Path -LiteralPath $ContextFile) -and ((Get-Item -LiteralPath $ContextFile).Length -gt 0)) {
+    $AsrArgs += @("--context-file", $ContextFile)
+  }
 }
 
-$UseChunking = ($null -ne $Python) -and (Test-Path -LiteralPath $Helper) -and ($ChunkSec -gt 0)
-if ($UseChunking) {
-  $ChunksJson = Join-Path $CacheDir "chunks.json"
-  if (-not (Test-Path -LiteralPath $ChunksJson)) {
-    $VadLog = Join-Path $CacheDir "vad.log"
-    if (-not $NoVad -and $VadBin -and $VadModel) {
-      & $VadBin.FullName -vm $VadModel -vt 0.45 -vspd 250 -vsd 300 -f $Wav *> $VadLog
-    } else {
-      "" | Set-Content -LiteralPath $VadLog
-    }
+# Native tools write UTF-8 JSON; save stdout bytes untouched (PowerShell 5 would re-encode with '>')
+function Invoke-ToFile([string]$Exe, [string[]]$ArgList, [string]$OutFile) {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Exe
+  $psi.Arguments = ($ArgList | ForEach-Object { '"' + ($_ -replace '\\(?=\\*")', '\\' -replace '"', '\"') + '"' }) -join ' '
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $fs = [System.IO.File]::Create($OutFile)
+  try { $p.StandardOutput.BaseStream.CopyTo($fs) } finally { $fs.Dispose() }
+  $p.WaitForExit()
+  return $p.ExitCode
+}
+
+$ChunksJson = Join-Path $CacheDir "chunks.json"
+if (-not (Test-Path -LiteralPath $ChunksJson)) {
+  if ($ChunkSec -gt 0) {
+    $VadJson = Join-Path $CacheDir "vad.json"
+    $rc = Invoke-ToFile $Bin @("vad", "--vad", $VadModel, "--wav", $Wav) $VadJson
+    if ($rc -ne 0) { Set-Content -LiteralPath $VadJson -Value "[]" }
     $MaxChunkSec = $ChunkSec + [int][Math]::Ceiling($ChunkSec / 3.0)
-    & $Python $Helper plan-chunks --vad-output $VadLog --duration $Duration --target-chunk-s $ChunkSec --max-chunk-s $MaxChunkSec --out $ChunksJson | Out-Null
-  }
-
-  $Chunks = Get-Content -LiteralPath $ChunksJson -Raw | ConvertFrom-Json
-  $Total = $Chunks.Count
-  Write-Host "[2/3] Transcribing in $Total chunk(s)..."
-
-  foreach ($ch in $Chunks) {
-    $idx = [int]$ch.index
-    $pad = $idx.ToString("0000")
-    $doneFile = Join-Path $ChunksDir "chunk_$pad.done"
-    $srtFile  = Join-Path $ChunksDir "chunk_$pad.srt"
-    $num = $idx + 1
-    if ((Test-Path -LiteralPath $doneFile) -and (Test-Path -LiteralPath $srtFile)) {
-      Write-Host "      [$num/$Total] $($ch.start)s -> $($ch.end)s (cached)"
-      continue
-    }
-    Write-Host "      [$num/$Total] $($ch.start)s -> $($ch.end)s ..."
-    $tmpWav = Join-Path $ChunksDir "chunk_$pad.tmp.wav"
-    $tmpPrefix = Join-Path $ChunksDir "chunk_$pad.tmp"
-    $inWav = $Wav
-    if ($Total -gt 1) {
-      & ffmpeg -y -v error -ss "$($ch.start)" -to "$($ch.end)" -i $Wav -c copy $tmpWav
-      $inWav = $tmpWav
-    }
-    & $Bin.FullName @WhisperArgs -f $inWav -osrt -of $tmpPrefix
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$tmpPrefix.srt")) {
-      throw "whisper-cli failed on chunk $num"
-    }
-    Move-Item -LiteralPath "$tmpPrefix.srt" -Destination $srtFile -Force
-    if (Test-Path -LiteralPath $tmpWav) { Remove-Item -LiteralPath $tmpWav -Force }
-    "" | Set-Content -LiteralPath $doneFile
-  }
-
-  Write-Host "[3/3] Merging & formatting Persian subtitles..."
-  $MergeArgs = @($Helper, "merge-and-clean", "--chunks", $ChunksJson, "--chunks-dir", $ChunksDir, "--output", $OutSrt, "--max-len", "$MaxLen", "--max-lines", "$MaxLines")
-  if ($Rtl) { $MergeArgs += "--rtl" }
-  & $Python @MergeArgs
-} else {
-  Write-Host "[2/3] Transcribing (single pass)..."
-  $TmpPrefix = Join-Path $CacheDir "full.tmp"
-  if ($Python -and (Test-Path -LiteralPath $Helper)) {
-    & $Bin.FullName @WhisperArgs -f $Wav -pp -osrt -of $TmpPrefix
-    Write-Host "[3/3] Formatting Persian subtitles..."
-    $MergeArgs = @($Helper, "merge-and-clean", "--input", "$TmpPrefix.srt", "--output", $OutSrt, "--max-len", "$MaxLen", "--max-lines", "$MaxLines")
-    if ($Rtl) { $MergeArgs += "--rtl" }
-    & $Python @MergeArgs
+    & $Python $Helper plan-chunks --vad-json $VadJson --duration $Duration --target-chunk-s $ChunkSec --max-chunk-s $MaxChunkSec --out $ChunksJson | Out-Null
   } else {
-    & $Bin.FullName @WhisperArgs -f $Wav --max-len $MaxLen --split-on-word -pp -osrt -of $TmpPrefix
-    Move-Item -LiteralPath "$TmpPrefix.srt" -Destination $OutSrt -Force
+    $d = $Duration.ToString([Globalization.CultureInfo]::InvariantCulture)
+    Set-Content -LiteralPath $ChunksJson -Value "[{`"index`": 0, `"start`": 0.0, `"end`": $d}]"
   }
 }
+
+$Chunks = @(Get-Content -LiteralPath $ChunksJson -Raw | ConvertFrom-Json)
+$Total = $Chunks.Count
+Write-Host "[2/3] Transcribing in $Total chunk(s) with TinyASR (lang: $Lang, beam: $BeamSize)..."
+
+foreach ($ch in $Chunks) {
+  $idx = [int]$ch.index
+  $pad = $idx.ToString("0000")
+  $doneFile = Join-Path $ChunksDir "chunk_$pad.done"
+  $outFile  = Join-Path $ChunksDir "chunk_$pad.json"
+  $num = $idx + 1
+  if ((Test-Path -LiteralPath $doneFile) -and (Test-Path -LiteralPath $outFile)) {
+    Write-Host "      [$num/$Total] $($ch.start)s -> $($ch.end)s (cached)"
+    continue
+  }
+  Write-Host "      [$num/$Total] $($ch.start)s -> $($ch.end)s ..."
+  $tmpWav  = Join-Path $ChunksDir "chunk_$pad.tmp.wav"
+  $tmpJson = Join-Path $ChunksDir "chunk_$pad.tmp.json"
+  $inWav = $Wav
+  if ($Total -gt 1) {
+    & ffmpeg -y -v error -ss "$($ch.start)" -to "$($ch.end)" -i $Wav -c copy $tmpWav
+    if ($LASTEXITCODE -ne 0) { throw "ffmpeg failed to cut chunk $num" }
+    $inWav = $tmpWav
+  }
+  $rc = Invoke-ToFile $Bin ($AsrArgs + @("--wav", $inWav)) $tmpJson
+  if ($rc -ne 0) {
+    Remove-Item -LiteralPath $tmpJson, $tmpWav -Force -ErrorAction SilentlyContinue
+    throw "TinyASR failed on chunk $num (exit $rc)"
+  }
+  Move-Item -LiteralPath $tmpJson -Destination $outFile -Force
+  if (Test-Path -LiteralPath $tmpWav) { Remove-Item -LiteralPath $tmpWav -Force }
+  "" | Set-Content -LiteralPath $doneFile
+}
+
+Write-Host "[3/3] Building & formatting Persian subtitles..."
+$MergeArgs = @($Helper, "merge-and-clean", "--chunks", $ChunksJson, "--chunks-dir", $ChunksDir, "--output", $OutSrt, "--max-len", "$MaxLen", "--max-lines", "$MaxLines")
+if ($Rtl) { $MergeArgs += "--rtl" }
+& $Python @MergeArgs
+if ($LASTEXITCODE -ne 0) { throw "Subtitle formatting failed." }
 
 if (-not $KeepCache) { Remove-Item -LiteralPath $CacheDir -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host "Done: $OutSrt"

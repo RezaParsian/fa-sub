@@ -1,0 +1,17 @@
+[package]
+name = "fa-transcribe"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "TinyASR command-line engine for whisper-fa-kit: speech segments (Silero VAD) and word-timed transcription as JSON"
+publish = false
+
+[dependencies]
+# Sparse checkout made by fa-sub.sh / fa-sub.ps1 (only src/ + include/ of github.com/dkaraush/tinyasr)
+tinyasr = { path = "../tinyasr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

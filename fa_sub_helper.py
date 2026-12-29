@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Helper utilities for whisper-fa-kit:
+"""Helper utilities for whisper-fa-kit (TinyASR engine):
   1. plan-chunks: Split long audio at Silero VAD silence boundaries for safe resume & zero drift.
-  2. merge-and-clean: Merge chunk SRTs, normalize Persian script, strip repetition hallucinations,
-     wrap lines cleanly on word boundaries, and repair timestamps.
+  2. glossary-terms: Extract the correct spellings from glossary.txt to bias recognition toward them.
+  3. merge-and-clean: Group TinyASR word timestamps of all chunks into subtitle cues, normalize
+     Persian script, strip repetitions, apply the glossary, wrap lines cleanly on word boundaries,
+     and repair timestamps.
 """
 
 from __future__ import annotations
@@ -83,30 +85,23 @@ def parse_srt(path: Path) -> List[Cue]:
 # VAD chunk planner
 # ---------------------------------------------------------------------------
 
-VAD_SPEECH_RE = re.compile(
-    r"Speech segment\s+\d+:\s*start\s*=\s*([0-9.]+),\s*end\s*=\s*([0-9.]+)"
-)
-VAD_FALLBACK_RE = re.compile(
-    r"VAD segment\s+\d+:\s*start\s*=\s*([0-9.]+),\s*end\s*=\s*([0-9.]+)"
-)
-
-
-def parse_vad_segments(vad_text: str) -> List[Tuple[float, float]]:
-    # whisper-vad-speech-segments prints Speech segment in centiseconds (0.01s)
-    # and VAD segment debug lines in seconds.
+def parse_vad_json(path: str) -> List[Tuple[float, float]]:
+    """Speech segments [[start, end], ...] in seconds, as printed by `fa-transcribe vad`."""
+    if not path or not Path(path).exists():
+        return []
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8") or "[]")
+    except json.JSONDecodeError:
+        return []
     segs: List[Tuple[float, float]] = []
-    for m in VAD_SPEECH_RE.finditer(vad_text):
-        s = float(m.group(1)) / 100.0
-        e = float(m.group(2)) / 100.0
+    for item in data:
+        try:
+            s, e = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
         if e > s:
             segs.append((s, e))
-    if segs:
-        return segs
-    for m in VAD_FALLBACK_RE.finditer(vad_text):
-        s = float(m.group(1))
-        e = float(m.group(2))
-        if e > s:
-            segs.append((s, e))
+    segs.sort()
     return segs
 
 
@@ -230,7 +225,7 @@ def normalize_persian(text: str) -> str:
     text = text.replace("\u0679", "\u062a")  # ٹ -> ت
     text = text.replace("\u0691", "\u0631")  # ڑ -> ر
     text = text.replace("\u06ba", "\u0646")  # ں -> ن
-    # Remove stray CJK characters when mixed into Persian text (Whisper multilingual glitch)
+    # Remove stray CJK characters when mixed into Persian text (multilingual model glitch)
     if PERSIAN_CHAR_RE.search(text):
         text = re.sub(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+", " ", text)
     # Remove bidi/control garbage from raw output (we add RLM cleanly if requested)
@@ -344,6 +339,110 @@ def apply_glossary(text: str, rules: List[GlossaryRule]) -> str:
     for pat, dst in rules:
         text = pat.sub(dst, text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def glossary_targets(path: Path) -> List[str]:
+    """The correct spellings (right-hand side) of glossary.txt, unique, in file order."""
+    if not path or not path.exists():
+        return []
+    seen = set()
+    out: List[str] = []
+    for raw_line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for candidate in ("=>", "->", "="):
+            if candidate in line:
+                dst = normalize_persian(line.split(candidate, 1)[1])
+                if dst and dst not in seen:
+                    seen.add(dst)
+                    out.append(dst)
+                break
+    return out
+
+
+# ---------------------------------------------------------------------------
+# TinyASR word timestamps -> subtitle cues
+# ---------------------------------------------------------------------------
+
+SENTENCE_END_RE = re.compile(r"[.!?\u061f\u2026]+[\"'»)\]]*$")  # . ! ? ؟ …
+CLAUSE_END_RE = re.compile(r"[,\u060c;\u061b:]+[\"'»)\]]*$")      # , ، ; ؛ :
+
+
+def load_words(path: Path) -> List[dict]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [w for w in data if isinstance(w, dict) and "text" in w]
+
+
+def words_to_cues(
+    words: List[dict],
+    offset_s: float = 0.0,
+    max_chars: int = 42,
+    max_gap_s: float = 0.8,
+    max_dur_s: float = 7.0,
+) -> List[Cue]:
+    """Group word-timed tokens into cues: break on pauses, sentence/clause ends, length and duration."""
+    # 1. Merge "join" pieces (written without a space) into their previous token; drop paragraph marks
+    tokens: List[List] = []  # [text, start, end]
+    for w in words:
+        text = str(w.get("text", ""))
+        if not text.strip():
+            continue
+        try:
+            start = float(w.get("start", 0.0)) + offset_s
+            end = float(w.get("end", start)) + offset_s
+        except (TypeError, ValueError):
+            continue
+        if w.get("join") and tokens:
+            tokens[-1][0] += text.strip()
+            tokens[-1][2] = max(tokens[-1][2], end)
+        else:
+            tokens.append([text.strip(), start, max(end, start)])
+
+    # 2. Group tokens
+    groups: List[List[List]] = []
+    cur: List[List] = []
+    cur_len = 0
+    for tok in tokens:
+        if cur:
+            prev = cur[-1]
+            gap = tok[1] - prev[2]
+            new_len = cur_len + 1 + len(tok[0])
+            brk = (
+                gap > max_gap_s
+                or new_len > max_chars
+                or (tok[2] - cur[0][1]) > max_dur_s
+                or (SENTENCE_END_RE.search(prev[0]) and cur_len >= max_chars * 0.35)
+                or (CLAUSE_END_RE.search(prev[0]) and cur_len >= max_chars * 0.6)
+            )
+            if brk:
+                groups.append(cur)
+                cur, cur_len = [], 0
+        cur.append(tok)
+        cur_len = len(tok[0]) if cur_len == 0 else cur_len + 1 + len(tok[0])
+    if cur:
+        groups.append(cur)
+
+    cues = [
+        Cue(
+            start_ms=int(round(g[0][1] * 1000)),
+            end_ms=int(round(g[-1][2] * 1000)),
+            text=" ".join(t[0] for t in g),
+        )
+        for g in groups
+    ]
+
+    # 3. Keep each cue on screen long enough to read: linger up to 1.2 s minimum, never into the next cue
+    for i, cue in enumerate(cues):
+        limit = cues[i + 1].start_ms if i + 1 < len(cues) else cue.end_ms + 1500
+        want = max(cue.end_ms + 200, cue.start_ms + 1200)
+        cue.end_ms = max(cue.end_ms, min(want, limit))
+    return cues
 
 
 # ---------------------------------------------------------------------------
@@ -573,8 +672,7 @@ def write_srt_atomic(cues: List[Cue], out_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_plan_chunks(args: argparse.Namespace) -> int:
-    vad_text = Path(args.vad_output).read_text(encoding="utf-8", errors="replace") if args.vad_output and Path(args.vad_output).exists() else ""
-    segs = parse_vad_segments(vad_text)
+    segs = parse_vad_json(args.vad_json)
     chunks = plan_chunks(segs, args.duration, args.target_chunk_s, args.max_chunk_s)
     out = Path(args.out)
     out.write_text(json.dumps(chunks, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -582,22 +680,34 @@ def cmd_plan_chunks(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_glossary_terms(args: argparse.Namespace) -> int:
+    terms = glossary_targets(Path(args.glossary))
+    Path(args.out).write_text("\n".join(terms) + ("\n" if terms else ""), encoding="utf-8")
+    print(len(terms))
+    return 0
+
+
 def cmd_merge_and_clean(args: argparse.Namespace) -> int:
     raw_cues: List[Cue] = []
+    max_chars = args.max_len * max(args.max_lines, 1)
     if args.input:
-        raw_cues = parse_srt(Path(args.input))
+        # A single TinyASR words JSON (or, for convenience, an existing SRT to re-clean)
+        src = Path(args.input)
+        if src.suffix.lower() == ".srt":
+            raw_cues = parse_srt(src)
+        else:
+            raw_cues = words_to_cues(load_words(src), 0.0, max_chars)
     else:
         chunks = json.loads(Path(args.chunks).read_text(encoding="utf-8"))
         chunks_dir = Path(args.chunks_dir)
         for ch in chunks:
             idx = ch["index"]
-            offset_ms = int(round(float(ch["start"]) * 1000.0))
+            offset_s = float(ch["start"])
             max_end_ms = int(round(float(ch["end"]) * 1000.0)) + 500
-            srt_file = chunks_dir / f"chunk_{idx:04d}.srt"
-            for cue in parse_srt(srt_file):
-                s = cue.start_ms + offset_ms
-                e = min(cue.end_ms + offset_ms, max_end_ms)
-                raw_cues.append(Cue(s, e, cue.text))
+            words = load_words(chunks_dir / f"chunk_{idx:04d}.json")
+            for cue in words_to_cues(words, offset_s, max_chars):
+                cue.end_ms = min(cue.end_ms, max_end_ms)
+                raw_cues.append(cue)
 
     glossary_rules: List[GlossaryRule] = []
     if not args.no_glossary:
@@ -622,12 +732,17 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_plan = sub.add_parser("plan-chunks")
-    p_plan.add_argument("--vad-output", default="")
+    p_plan.add_argument("--vad-json", default="")
     p_plan.add_argument("--duration", type=float, required=True)
     p_plan.add_argument("--target-chunk-s", type=float, default=180.0)
     p_plan.add_argument("--max-chunk-s", type=float, default=240.0)
     p_plan.add_argument("--out", required=True)
     p_plan.set_defaults(func=cmd_plan_chunks)
+
+    p_terms = sub.add_parser("glossary-terms")
+    p_terms.add_argument("--glossary", required=True)
+    p_terms.add_argument("--out", required=True)
+    p_terms.set_defaults(func=cmd_glossary_terms)
 
     p_merge = sub.add_parser("merge-and-clean")
     p_merge.add_argument("--input", default="")
