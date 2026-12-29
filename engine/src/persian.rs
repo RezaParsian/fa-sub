@@ -661,6 +661,7 @@ pub fn merge_and_clean(
     max_len: usize,
     max_lines: usize,
     rtl_mark: bool,
+    is_persian: bool,
     glossary_rules: &[GlossaryRule],
 ) -> Vec<Cue> {
     let mut cleaned: Vec<Cue> = Vec::new();
@@ -668,9 +669,13 @@ pub fn merge_and_clean(
     let mut repeat_streak = 0usize;
 
     for cue in raw_cues {
-        let mut text = normalize_persian(&cue.text);
+        let mut text = if is_persian {
+            normalize_persian(&cue.text)
+        } else {
+            cue.text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
         text = collapse_repetitions(&text);
-        if !glossary_rules.is_empty() {
+        if is_persian && !glossary_rules.is_empty() {
             text = apply_glossary(&text, glossary_rules);
         }
         if !is_meaningful(&text) {
@@ -849,7 +854,7 @@ mod tests {
         assert_eq!(cues[1].text, "شروع می\u{200c}کنیم.");
         assert!(cues[0].end_ms <= cues[1].start_ms);
 
-        let cleaned = merge_and_clean(&cues, 42, 1, true, &[]);
+        let cleaned = merge_and_clean(&cues, 42, 1, true, true, &[]);
         assert!(cleaned[0].text.starts_with('\u{200f}'));
     }
 

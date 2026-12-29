@@ -1,11 +1,13 @@
-//! fa-sub: Standalone local Persian & Persian-English subtitle (SRT/VTT/TXT) generator
-//! powered by TinyASR + Silero VAD. Auto-downloads models and FFmpeg on first run.
+//! fa-sub: Standalone local multilingual subtitle (SRT/VTT/TXT) generator
+//! powered by TinyASR + TinyLID (auto language detection) + Silero VAD.
+//! Auto-downloads models and FFmpeg on first run.
 
 mod download;
 mod persian;
 mod wav;
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::time::{Instant, UNIX_EPOCH};
 
-use tinyasr::{Models, Transcription, Vad, VadState};
+use tinyasr::{lid, Models, Transcription, Vad, VadState};
 
 use crate::download::{download_gz_atomic, ensure_ffmpeg, file_size};
 use crate::persian::{
@@ -28,12 +30,14 @@ const RAW_BASE: &str =
     "https://raw.githubusercontent.com/dkaraush/tinyasr/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0/models";
 const VAD_CHUNK: usize = 512;
 
+#[allow(dead_code)]
 struct ModelPreset {
     name: &'static str,
     aliases: &'static [&'static str],
     file: &'static str,
     size_label: &'static str,
     min_bytes: u64,
+    langs: &'static [&'static str],
     notes: &'static str,
 }
 
@@ -44,7 +48,8 @@ const MODELS: &[ModelPreset] = &[
         file: "en-fa.tzf",
         size_label: "~29 MB",
         min_bytes: 25_000_000,
-        notes: "Persian + English words (recommended)",
+        langs: &["fa", "en"],
+        notes: "Persian + English (auto-switches between fa & en)",
     },
     ModelPreset {
         name: "fa",
@@ -52,13 +57,146 @@ const MODELS: &[ModelPreset] = &[
         file: "fa.tzf",
         size_label: "~34 MB",
         min_bytes: 30_000_000,
+        langs: &["fa"],
         notes: "Persian only",
     },
+    ModelPreset {
+        name: "en-es-it-pt",
+        aliases: &["en-es-it-pt", "en", "es", "it", "pt"],
+        file: "en-es-it-pt.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["en", "es", "it", "pt"],
+        notes: "English, Spanish, Italian, Portuguese",
+    },
+    ModelPreset {
+        name: "ar",
+        aliases: &["ar", "arabic"],
+        file: "ar.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["ar"],
+        notes: "Arabic",
+    },
+    ModelPreset {
+        name: "tr-az",
+        aliases: &["tr-az", "tr", "az", "turkish"],
+        file: "tr-az.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["tr", "az"],
+        notes: "Turkish, Azerbaijani",
+    },
+    ModelPreset {
+        name: "ku",
+        aliases: &["ku", "kurdish", "ku-sorani", "ku-kurmanji"],
+        file: "ku.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["ku-Sorani", "ku-Kurmanji"],
+        notes: "Kurdish (Sorani & Kurmanji)",
+    },
+    ModelPreset {
+        name: "fr-de",
+        aliases: &["fr-de", "fr", "de", "french", "german"],
+        file: "fr-de.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["fr", "de"],
+        notes: "French, German",
+    },
+    ModelPreset {
+        name: "en-ru-uk",
+        aliases: &["en-ru-uk", "ru", "uk", "russian"],
+        file: "en-ru-uk.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["en", "ru", "uk"],
+        notes: "English, Russian, Ukrainian",
+    },
+    ModelPreset {
+        name: "hi-mr-ur",
+        aliases: &["hi-mr-ur", "hi", "mr", "ur"],
+        file: "hi-mr-ur.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["hi", "mr", "ur"],
+        notes: "Hindi, Marathi, Urdu",
+    },
+    ModelPreset {
+        name: "ja",
+        aliases: &["ja", "japanese"],
+        file: "ja.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["ja"],
+        notes: "Japanese",
+    },
+    ModelPreset {
+        name: "ko",
+        aliases: &["ko", "korean"],
+        file: "ko.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["ko"],
+        notes: "Korean",
+    },
+    ModelPreset {
+        name: "zh",
+        aliases: &["zh", "chinese"],
+        file: "zh.tzf",
+        size_label: "~35 MB",
+        min_bytes: 25_000_000,
+        langs: &["zh"],
+        notes: "Chinese",
+    },
+];
+
+/// Languages considered during `-m auto -l auto` detection.
+const AUTO_CANDIDATES: &[&str] = &[
+    "fa",
+    "en",
+    "ar",
+    "tr",
+    "az",
+    "ku-Sorani",
+    "ku-Kurmanji",
+    "fr",
+    "de",
+    "es",
+    "it",
+    "pt",
+    "ru",
+    "uk",
+    "hi",
+    "mr",
+    "ur",
+    "ja",
+    "ko",
+    "zh",
 ];
 
 fn find_preset(name: &str) -> Option<&'static ModelPreset> {
     let key = name.trim().to_lowercase();
     MODELS.iter().find(|m| m.aliases.iter().any(|&a| a == key))
+}
+
+/// Map a detected/requested language code to the best model preset.
+fn preset_for_lang(lang: &str) -> &'static ModelPreset {
+    let lower = lang.trim().to_lowercase();
+    // Prefer en-fa for both Persian and English so one 29 MB model covers both
+    if lower == "fa" || lower == "en" {
+        return &MODELS[0];
+    }
+    for m in MODELS {
+        if m.langs.iter().any(|l| l.eq_ignore_ascii_case(&lower)) {
+            return m;
+        }
+    }
+    if lower == "ku" {
+        return find_preset("ku").unwrap();
+    }
+    &MODELS[0]
 }
 
 fn die(msg: impl AsRef<str>) -> ! {
@@ -132,7 +270,6 @@ fn cache_root() -> PathBuf {
     }
 }
 
-/// Prefer existing `./models/<file>` or `<exe_dir>/models/<file>`, else `<data_dir>/models/<file>`.
 fn resolve_model_file(data_models_dir: &Path, filename: &str, min_bytes: u64) -> PathBuf {
     let cwd_cand = PathBuf::from("models").join(filename);
     if cwd_cand.exists() && file_size(&cwd_cand) >= min_bytes {
@@ -204,22 +341,24 @@ struct Opts {
 
 fn print_usage() {
     println!(
-        "fa-sub {} (TinyASR v{}) — Local Persian & Persian-English subtitle generator
+        "fa-sub {} (TinyASR v{}) — Standalone offline subtitle generator (Persian, English & 18+ languages)
 
 Usage:
   fa-sub [options] <video-or-audio-file> [more-files...]
-  fa-sub --select-model                 Pick/download default model and exit
+  fa-sub --select-model                 Pick default model mode and exit
 
-On first run, models (~29 MB) and FFmpeg (if not installed) are downloaded
-automatically and cached for future runs.
+By default (-m auto -l auto), fa-sub detects the spoken language automatically
+using TinyLID + Silero VAD and downloads/uses the matching model (~29-35 MB).
+FFmpeg is also downloaded automatically if not installed.
 
 Options:
-  -m, --model <name|path>  Use model for this run:
-                             en-fa  (~29 MB, Persian + English, recommended)
-                             fa     (~34 MB, Persian only)
-                           or path to a local .tzf model file
+  -m, --model <name|path>  Model preset or local .tzf file (default: auto):
+                             auto         Auto-detect language & pick best model (recommended)
+                             en-fa        Persian + English (~29 MB, auto-switches fa/en)
+                             fa           Persian only (~34 MB)
+                             ar, tr-az, ku, fr-de, en-es-it-pt, en-ru-uk, hi-mr-ur, ja, ko, zh
       --select-model       Show the model menu again and save a new default
-  -l, --lang <code>        Spoken language code (default: fa; en-fa also accepts en)
+  -l, --lang <code>        Spoken language code (default: auto; e.g. fa, en, ar, tr, de, fr, ku-Sorani)
   -o, --output <file.srt>  Output SRT path (single-file mode only; default: <input>.srt)
       --txt                Also write plain-text transcript (<output>.txt)
       --vtt                Also write WebVTT subtitles (<output>.vtt)
@@ -232,7 +371,7 @@ Options:
       --glossary <file>    Custom glossary file (default: ./glossary.txt if present)
       --no-glossary        Disable glossary replacements and glossary biasing
       --no-bias            Don't bias recognition toward glossary terms
-      --rtl                Prepend Unicode RLM (\\u200F) to Persian lines
+      --rtl                Prepend Unicode RLM (\\u200F) to Persian/Arabic lines
       --filter             Enable ffmpeg highpass/lowpass filter for noisy recordings
       --fresh              Ignore saved progress cache and start over
       --keep-cache         Keep intermediate cache files after completion
@@ -247,7 +386,7 @@ fn parse_args() -> Opts {
     let mut o = Opts {
         model: None,
         select_model: false,
-        lang: "fa".into(),
+        lang: "auto".into(),
         output: None,
         write_txt: false,
         write_vtt: false,
@@ -366,52 +505,71 @@ fn choose_model_interactive(
     data_models_dir: &Path,
     choice_file: &Path,
     saved: Option<&str>,
-) -> &'static ModelPreset {
-    let current = saved.unwrap_or("en-fa");
+) -> String {
+    let current = saved.unwrap_or("auto");
     let mut default_num = 1usize;
 
-    eprintln!("\nSelect the TinyASR model to use (downloaded once, then reused):\n");
-    eprintln!("  {:<3} {:<9} {:<9} {:<12} {}", "#", "Preset", "Size", "Status", "Notes");
-    for (idx, m) in MODELS.iter().enumerate() {
-        let p = resolve_model_file(data_models_dir, m.file, m.min_bytes);
-        let status = if p.exists() && file_size(&p) >= m.min_bytes { "downloaded" } else { "-" };
-        let mark = if m.name == current {
+    // Menu options: 1) auto, then popular presets
+    let menu: &[(&str, &str, &str)] = &[
+        ("auto", "~29 MB", "Auto-detect language & pick best model (recommended)"),
+        ("en-fa", "~29 MB", "Persian + English (auto-switches between fa & en)"),
+        ("fa", "~34 MB", "Persian only"),
+        ("ar", "~35 MB", "Arabic"),
+        ("tr-az", "~35 MB", "Turkish / Azerbaijani"),
+        ("ku", "~35 MB", "Kurdish (Sorani & Kurmanji)"),
+        ("fr-de", "~35 MB", "French / German"),
+        ("en-es-it-pt", "~35 MB", "English / Spanish / Italian / Portuguese"),
+    ];
+
+    eprintln!("\nSelect the default TinyASR model mode:\n");
+    eprintln!("  {:<3} {:<12} {:<9} {:<12} {}", "#", "Preset", "Size", "Status", "Notes");
+    for (idx, &(name, size, notes)) in menu.iter().enumerate() {
+        let status = if name == "auto" {
+            "smart"
+        } else if let Some(p) = find_preset(name) {
+            let f = resolve_model_file(data_models_dir, p.file, p.min_bytes);
+            if f.exists() && file_size(&f) >= p.min_bytes { "downloaded" } else { "-" }
+        } else {
+            "-"
+        };
+        let mark = if name == current {
             default_num = idx + 1;
             "*"
         } else {
             " "
         };
         eprintln!(
-            "{mark} {:<3} {:<9} {:<9} {:<12} {}",
+            "{mark} {:<3} {:<12} {:<9} {:<12} {}",
             format!("{})", idx + 1),
-            m.name,
-            m.size_label,
+            name,
+            size,
             status,
-            m.notes
+            notes
         );
     }
     eprintln!("\n  Tip: run with --select-model to change this later, or -m <preset> for a single run.");
 
     let chosen = loop {
-        eprint!("  Your choice [1-{}] (Enter = {default_num}): ", MODELS.len());
+        eprint!("  Your choice [1-{}] (Enter = {default_num}): ", menu.len());
         let _ = io::stderr().flush();
         let mut line = String::new();
         if io::stdin().read_line(&mut line).is_err() {
-            break &MODELS[default_num - 1];
+            break menu[default_num - 1].0.to_string();
         }
         let ans = line.trim();
-        let ans = if ans.is_empty() {
-            break &MODELS[default_num - 1];
-        } else {
-            ans
-        };
+        if ans.is_empty() {
+            break menu[default_num - 1].0.to_string();
+        }
         if let Ok(num) = ans.parse::<usize>() {
-            if num >= 1 && num <= MODELS.len() {
-                break &MODELS[num - 1];
+            if num >= 1 && num <= menu.len() {
+                break menu[num - 1].0.to_string();
             }
         }
+        if ans.eq_ignore_ascii_case("auto") {
+            break "auto".to_string();
+        }
         if let Some(m) = find_preset(ans) {
-            break m;
+            break m.name.to_string();
         }
         eprintln!("  Invalid choice: {ans}");
     };
@@ -419,9 +577,47 @@ fn choose_model_interactive(
     if let Some(parent) = choice_file.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(choice_file, format!("{}\n", chosen.name));
-    eprintln!("  Saved default model: {} ({})\n", chosen.name, choice_file.display());
+    let _ = fs::write(choice_file, format!("{chosen}\n"));
+    eprintln!("  Saved default model: {chosen} ({})\n", choice_file.display());
     chosen
+}
+
+// ---------------------------------------------------------------------------
+// Language detection via TinyLID
+// ---------------------------------------------------------------------------
+
+fn detect_language(
+    lid_cache: &mut Option<lid::Model>,
+    data_models_dir: &Path,
+    vad_path: &Path,
+    wav_path: &Path,
+    candidates: &[&str],
+    threads: usize,
+) -> Result<Option<(String, f32)>, String> {
+    if lid_cache.is_none() {
+        let lid_path = resolve_model_file(data_models_dir, "tinylid.bin", 3_000_000);
+        download_gz_atomic(
+            &format!("{RAW_BASE}/tinylid.bin.gz"),
+            &lid_path,
+            3_000_000,
+            "TinyLID language detector (~4 MB)",
+        )?;
+        let mut m = lid::Model::from_file(&lid_path)
+            .map_err(|e| format!("TinyLID load failed: {e}"))?;
+        let vad_bytes = fs::read(vad_path).map_err(|e| format!("cannot read VAD: {e}"))?;
+        let _ = m.set_vad(&vad_bytes);
+        m.set_threads(threads.max(1));
+        *lid_cache = Some(m);
+    }
+
+    // Read up to first 60s of audio (TinyLID uses Silero VAD to extract up to 30s of pure speech)
+    let mut wav = Wav::open(wav_path)?;
+    let mut sample = Vec::new();
+    let _ = wav.read(&mut sample, SAMPLE_RATE * 60)?;
+    if sample.is_empty() {
+        return Ok(None);
+    }
+    Ok(lid_cache.as_ref().unwrap().detect(&sample, candidates))
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +808,7 @@ fn transcribe_range(
 fn cache_key_for(
     abs_video: &Path,
     model_path: &Path,
+    lang: &str,
     opts: &Opts,
     glossary_path: Option<&Path>,
 ) -> String {
@@ -627,12 +824,12 @@ fn cache_key_for(
         }
     }
     model_path.file_name().hash(&mut h);
-    opts.lang.hash(&mut h);
+    lang.hash(&mut h);
     opts.beam.hash(&mut h);
     opts.filter.hash(&mut h);
     opts.chunk_sec.hash(&mut h);
     opts.prompt.hash(&mut h);
-    if !opts.no_glossary && opts.use_bias {
+    if lang.eq_ignore_ascii_case("fa") && !opts.no_glossary && opts.use_bias {
         if let Some(gp) = glossary_path {
             if let Ok(m) = fs::metadata(gp) {
                 m.len().hash(&mut h);
@@ -645,6 +842,31 @@ fn cache_key_for(
         }
     }
     format!("{:016x}", h.finish())
+}
+
+fn audio_cache_key_for(abs_video: &Path, filter: bool) -> String {
+    let mut h = DefaultHasher::new();
+    abs_video.hash(&mut h);
+    if let Ok(m) = fs::metadata(abs_video) {
+        m.len().hash(&mut h);
+        if let Ok(mt) = m.modified() {
+            if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                d.as_secs().hash(&mut h);
+            }
+        }
+    }
+    filter.hash(&mut h);
+    format!("audio_{:016x}", h.finish())
+}
+
+fn ensure_preset_downloaded(data_models_dir: &Path, preset: &ModelPreset) -> (PathBuf, String) {
+    let p = resolve_model_file(data_models_dir, preset.file, preset.min_bytes);
+    let url = format!("{RAW_BASE}/{}.gz", preset.file);
+    let label = format!("{} ({})", preset.name, preset.size_label);
+    if let Err(e) = download_gz_atomic(&url, &p, preset.min_bytes, &format!("TinyASR model {label}")) {
+        die(e);
+    }
+    (p, label)
 }
 
 // ---------------------------------------------------------------------------
@@ -661,57 +883,56 @@ fn main() {
     let saved_preset = fs::read_to_string(&choice_file)
         .ok()
         .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-        .filter(|s| find_preset(s).is_some());
+        .filter(|s| s.eq_ignore_ascii_case("auto") || find_preset(s).is_some());
 
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
 
-    // Priority: --select-model > -m > $FA_SUB_MODEL > saved > interactive menu > en-fa
+    // Priority: --select-model > -m > $FA_SUB_MODEL > saved > interactive menu > auto
     let model_spec = if opts.select_model {
         if !interactive {
             die("--select-model needs an interactive terminal (or use -m <preset>).");
         }
         choose_model_interactive(&data_models_dir, &choice_file, saved_preset.as_deref())
-            .name
-            .to_string()
     } else if let Some(ref m) = opts.model {
         m.clone()
     } else if let Ok(env_m) = env::var("FA_SUB_MODEL") {
         if !env_m.trim().is_empty() {
             env_m
         } else {
-            saved_preset.unwrap_or_else(|| "en-fa".into())
+            saved_preset.unwrap_or_else(|| "auto".into())
         }
     } else if let Some(ref saved) = saved_preset {
         saved.clone()
     } else if interactive {
         choose_model_interactive(&data_models_dir, &choice_file, None)
-            .name
-            .to_string()
     } else {
-        "en-fa".into()
+        "auto".into()
     };
 
-    let (model_path, model_label) = if let Some(preset) = find_preset(&model_spec) {
-        let p = resolve_model_file(&data_models_dir, preset.file, preset.min_bytes);
-        let url = format!("{RAW_BASE}/{}.gz", preset.file);
-        let label = format!("{} ({})", preset.name, preset.size_label);
-        if let Err(e) = download_gz_atomic(&url, &p, preset.min_bytes, &format!("TinyASR model {label}")) {
-            die(e);
-        }
-        (p, label)
-    } else {
-        let p = PathBuf::from(&model_spec);
-        if !p.exists() {
-            die(format!(
-                "Unknown model preset or missing file: {model_spec}\nValid presets: en-fa, fa (or path to a .tzf file)"
-            ));
-        }
-        let label = p.file_name().and_then(|s| s.to_str()).unwrap_or("custom").to_string();
-        (p, label)
-    };
+    let is_auto_model = model_spec.eq_ignore_ascii_case("auto");
 
-    if opts.videos.is_empty() {
-        println!("Model ready: {model_label} -> {}", model_path.display());
+    // Validate model_spec early (and handle --select-model without videos)
+    if !is_auto_model {
+        if let Some(preset) = find_preset(&model_spec) {
+            let (p, label) = ensure_preset_downloaded(&data_models_dir, preset);
+            if opts.videos.is_empty() {
+                println!("Model ready: {label} -> {}", p.display());
+                return;
+            }
+        } else {
+            let p = PathBuf::from(&model_spec);
+            if !p.exists() {
+                die(format!(
+                    "Unknown model preset or missing file: {model_spec}\nValid presets: auto, en-fa, fa, ar, tr-az, ku, fr-de, en-es-it-pt, en-ru-uk, hi-mr-ur, ja, ko, zh (or a .tzf path)"
+                ));
+            }
+            if opts.videos.is_empty() {
+                println!("Model ready: {}", p.display());
+                return;
+            }
+        }
+    } else if opts.videos.is_empty() {
+        println!("Default mode set to: auto (detects language per file and downloads the matching model on demand)");
         return;
     }
 
@@ -728,12 +949,7 @@ fn main() {
 
     let ffmpeg_bin = ensure_ffmpeg(&ddir).unwrap_or_else(|e| die(e));
 
-    // Load TinyASR models once for all input files
-    let mut models = Models::load_file(&model_path, &vad_path)
-        .unwrap_or_else(|e| die(format!("Failed to load TinyASR model: {e}")));
-    models.set_threads(opts.threads.max(1));
-
-    // Glossary
+    // Glossary (applied when language is Persian)
     let glossary_path = if opts.no_glossary {
         None
     } else {
@@ -753,6 +969,8 @@ fn main() {
         String::new()
     };
 
+    let mut loaded_models: HashMap<PathBuf, Models> = HashMap::new();
+    let mut lid_model: Option<lid::Model> = None;
     let show_progress = io::stderr().is_terminal();
     let total_files = opts.videos.len();
 
@@ -777,19 +995,16 @@ fn main() {
             out_srt.clone()
         };
 
-        let key = cache_key_for(&abs_video, &model_path, &opts, glossary_path.as_deref());
-        let cache_dir = cache_root().join(&key);
-        let chunks_dir = cache_dir.join("chunks");
-        if opts.fresh && cache_dir.exists() {
-            let _ = fs::remove_dir_all(&cache_dir);
+        // Step 1: Extract 16kHz mono PCM WAV via FFmpeg (needed before language detection)
+        let audio_dir = cache_root().join(audio_cache_key_for(&abs_video, opts.filter));
+        if opts.fresh && audio_dir.exists() {
+            let _ = fs::remove_dir_all(&audio_dir);
         }
-        fs::create_dir_all(&chunks_dir).unwrap_or_else(|e| die(format!("cannot create cache dir: {e}")));
-
-        // Step 1: Extract 16kHz mono PCM WAV via FFmpeg
-        let wav_path = cache_dir.join("audio.wav");
+        fs::create_dir_all(&audio_dir).unwrap_or_else(|e| die(format!("cannot create cache dir: {e}")));
+        let wav_path = audio_dir.join("audio.wav");
         if !wav_path.exists() {
             println!("[1/3] Extracting audio...");
-            let tmp_wav = cache_dir.join("audio.tmp.wav");
+            let tmp_wav = audio_dir.join("audio.tmp.wav");
             let mut cmd = Command::new(&ffmpeg_bin);
             cmd.args(["-y", "-v", "error", "-i"]).arg(&abs_video);
             if opts.filter {
@@ -809,13 +1024,98 @@ fn main() {
         let duration = Wav::open(&wav_path)
             .unwrap_or_else(|e| die(e))
             .duration_s();
+
+        // Resolve (model_path, model_label, effective_lang) for this file
+        let want_auto_lang = opts.lang.eq_ignore_ascii_case("auto");
+        let (model_path, model_label, effective_lang) = if is_auto_model {
+            let detected_lang = if want_auto_lang {
+                match detect_language(
+                    &mut lid_model,
+                    &data_models_dir,
+                    &vad_path,
+                    &wav_path,
+                    AUTO_CANDIDATES,
+                    opts.threads,
+                ) {
+                    Ok(Some((lang, p))) => {
+                        println!("      Detected language: {lang} ({:.0}%)", p * 100.0);
+                        lang
+                    }
+                    Ok(None) => {
+                        println!("      No speech detected for LID; defaulting to fa.");
+                        "fa".to_string()
+                    }
+                    Err(e) => {
+                        eprintln!("      Warning: language detection failed ({e}); defaulting to fa.");
+                        "fa".to_string()
+                    }
+                }
+            } else {
+                opts.lang.clone()
+            };
+            let preset = preset_for_lang(&detected_lang);
+            let (p, label) = ensure_preset_downloaded(&data_models_dir, preset);
+            (p, label, detected_lang)
+        } else if let Some(preset) = find_preset(&model_spec) {
+            let (p, label) = ensure_preset_downloaded(&data_models_dir, preset);
+            let lang = if !want_auto_lang {
+                opts.lang.clone()
+            } else if preset.langs.len() == 1 {
+                preset.langs[0].to_string()
+            } else {
+                match detect_language(
+                    &mut lid_model,
+                    &data_models_dir,
+                    &vad_path,
+                    &wav_path,
+                    preset.langs,
+                    opts.threads,
+                ) {
+                    Ok(Some((lang, prob))) => {
+                        println!("      Detected language: {lang} ({:.0}%)", prob * 100.0);
+                        lang
+                    }
+                    Ok(None) => preset.langs[0].to_string(),
+                    Err(e) => {
+                        eprintln!("      Warning: language detection failed ({e}); using {}.", preset.langs[0]);
+                        preset.langs[0].to_string()
+                    }
+                }
+            };
+            (p, label, lang)
+        } else {
+            let p = PathBuf::from(&model_spec);
+            let label = p.file_name().and_then(|s| s.to_str()).unwrap_or("custom").to_string();
+            let lang = if want_auto_lang { "fa".to_string() } else { opts.lang.clone() };
+            (p, label, lang)
+        };
+
+        // Load model (cached in memory across batch files)
+        if !loaded_models.contains_key(&model_path) {
+            let mut m = Models::load_file(&model_path, &vad_path)
+                .unwrap_or_else(|e| die(format!("Failed to load TinyASR model: {e}")));
+            m.set_threads(opts.threads.max(1));
+            loaded_models.insert(model_path.clone(), m);
+        }
+        let models = loaded_models.get(&model_path).unwrap();
+
         println!(
-            "      File: {} ({}) | Model: {} | Threads: {}",
+            "      File: {} ({}) | Model: {} | Lang: {} | Threads: {}",
             video.file_name().and_then(|s| s.to_str()).unwrap_or(""),
             fmt_clock(duration),
             model_label,
+            effective_lang,
             opts.threads
         );
+
+        // Per-file resume cache (keyed by video + model + resolved language + options)
+        let key = cache_key_for(&abs_video, &model_path, &effective_lang, &opts, glossary_path.as_deref());
+        let cache_dir = cache_root().join(&key);
+        let chunks_dir = cache_dir.join("chunks");
+        if opts.fresh && cache_dir.exists() {
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+        fs::create_dir_all(&chunks_dir).unwrap_or_else(|e| die(format!("cannot create cache dir: {e}")));
 
         // Step 2: Plan chunks & transcribe with per-chunk resume
         let chunks_file = cache_dir.join("chunks.tsv");
@@ -832,10 +1132,13 @@ fn main() {
             list
         });
 
+        let is_persian = effective_lang.eq_ignore_ascii_case("fa");
+        let active_gloss_ctx = if is_persian { gloss_ctx.as_str() } else { "" };
+
         let total_chunks = chunks.len();
         println!(
-            "[2/3] Transcribing in {total_chunks} chunk(s) with TinyASR (lang: {}, beam: {})...",
-            opts.lang, opts.beam
+            "[2/3] Transcribing in {total_chunks} chunk(s) with TinyASR (lang: {effective_lang}, beam: {})...",
+            opts.beam
         );
 
         let wall_start = Instant::now();
@@ -860,14 +1163,14 @@ fn main() {
                     fmt_clock(ch.end)
                 );
                 let ws = transcribe_range(
-                    &models,
+                    models,
                     &wav_path,
                     ch.start,
                     ch.end,
-                    &opts.lang,
+                    &effective_lang,
                     opts.beam,
                     &opts.prompt,
-                    &gloss_ctx,
+                    active_gloss_ctx,
                     show_progress,
                 )
                 .unwrap_or_else(|e| die(format!("TinyASR failed on chunk {label}: {e}")));
@@ -889,13 +1192,14 @@ fn main() {
             }
         }
 
-        // Step 3: Clean Persian script, wrap, repair timestamps & write outputs
-        println!("[3/3] Building & formatting Persian subtitles...");
+        // Step 3: Clean, wrap, repair timestamps & write outputs
+        println!("[3/3] Building & formatting subtitles...");
         let final_cues = merge_and_clean(
             &raw_cues,
             opts.max_len,
             opts.max_lines,
             opts.rtl,
+            is_persian,
             &glossary_rules,
         );
 
@@ -912,15 +1216,16 @@ fn main() {
             written.push(p.display().to_string());
         }
 
-        let extra = if glossary_rules.is_empty() {
-            String::new()
-        } else {
+        let extra = if is_persian && !glossary_rules.is_empty() {
             format!(" (glossary: {} rules)", glossary_rules.len())
+        } else {
+            String::new()
         };
         println!("Wrote {} cues to {}{extra}", final_cues.len(), written.join(", "));
 
         if !opts.keep_cache {
             let _ = fs::remove_dir_all(&cache_dir);
+            let _ = fs::remove_dir_all(&audio_dir);
         }
         println!("Done: {}", out_srt.display());
     }
