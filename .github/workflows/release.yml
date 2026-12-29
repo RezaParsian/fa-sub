@@ -1,4 +1,4 @@
-name: Release prebuilt binaries
+name: Release standalone binaries
 
 on:
   push:
@@ -17,20 +17,20 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: fa-transcribe-linux-x86_64
-            bin: fa-transcribe
+            asset: fa-sub-linux-x86_64
+            bin: fa-sub
           - os: macos-14
             target: aarch64-apple-darwin
-            asset: fa-transcribe-macos-arm64
-            bin: fa-transcribe
-          - os: macos-13
+            asset: fa-sub-macos-arm64
+            bin: fa-sub
+          - os: macos-14
             target: x86_64-apple-darwin
-            asset: fa-transcribe-macos-x86_64
-            bin: fa-transcribe
+            asset: fa-sub-macos-x86_64
+            bin: fa-sub
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: fa-transcribe-windows-x86_64.exe
-            bin: fa-transcribe.exe
+            asset: fa-sub-windows-x86_64.exe
+            bin: fa-sub.exe
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -41,14 +41,14 @@ jobs:
       - name: Fetch pinned TinyASR source (sparse)
         shell: bash
         run: |
-          REV=$(grep -m1 '^TINYASR_REV=' fa-sub.sh | cut -d'"' -f2)
+          REV=$(grep -m1 'TINYASR_REV' engine/src/main.rs | cut -d'"' -f2)
           mkdir -p tinyasr
           git -C tinyasr init -q
           git -C tinyasr remote add origin https://github.com/dkaraush/tinyasr
           git -C tinyasr sparse-checkout set src include
           git -C tinyasr fetch -q --depth 1 --filter=blob:none origin "$REV"
           git -C tinyasr -c advice.detachedHead=false checkout -q --force FETCH_HEAD
-      - name: Build release binary
+      - name: Build standalone release binary
         shell: bash
         run: |
           cargo build --release --target ${{ matrix.target }} --manifest-path engine/Cargo.toml

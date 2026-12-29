@@ -1,202 +1,459 @@
-//! fa-transcribe: the TinyASR engine of whisper-fa-kit.
-//!
-//!   fa-transcribe vad --vad silero_vad.onnx --wav audio.wav
-//!       -> JSON [[start, end], ...] speech segments in seconds (used to cut chunks at real silences)
-//!
-//!   fa-transcribe asr --model fa.tzf --vad silero_vad.onnx --wav audio.wav [--lang fa] [--threads N]
-//!                     [--beam N] [--prompt TEXT] [--context-file FILE] [--score X] [--progress]
-//!       -> JSON [{"text","start","end"[,"join":true]}, ...] word timestamps in seconds
-//!
-//! Audio must be 16 kHz mono 16-bit PCM WAV (the scripts convert with ffmpeg).
+//! fa-sub: Standalone local Persian & Persian-English subtitle (SRT/VTT/TXT) generator
+//! powered by TinyASR + Silero VAD. Auto-downloads models and FFmpeg on first run.
 
-use std::fs::File;
-use std::io::{self, BufReader, IsTerminal, Read, Write};
-use std::process::exit;
-use std::time::Instant;
+mod download;
+mod persian;
+mod wav;
+
+use std::collections::hash_map::DefaultHasher;
+use std::env;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+use std::time::{Instant, UNIX_EPOCH};
 
 use tinyasr::{Models, Transcription, Vad, VadState};
 
-const SR: usize = 16_000;
-const VAD_CHUNK: usize = 512; // Silero VAD window at 16 kHz
+use crate::download::{download_gz_atomic, ensure_ffmpeg, file_size};
+use crate::persian::{
+    glossary_targets, load_glossary, merge_and_clean, plan_chunks, words_to_cues, write_srt,
+    write_txt, write_vtt, Chunk, Cue, TimedWord,
+};
+use crate::wav::{Wav, SAMPLE_RATE};
+
+const TINYASR_REV: &str = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0";
+const RAW_BASE: &str =
+    "https://raw.githubusercontent.com/dkaraush/tinyasr/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0/models";
+const VAD_CHUNK: usize = 512;
+
+struct ModelPreset {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    file: &'static str,
+    size_label: &'static str,
+    min_bytes: u64,
+    notes: &'static str,
+}
+
+const MODELS: &[ModelPreset] = &[
+    ModelPreset {
+        name: "en-fa",
+        aliases: &["en-fa", "fa-en", "mixed"],
+        file: "en-fa.tzf",
+        size_label: "~29 MB",
+        min_bytes: 25_000_000,
+        notes: "Persian + English words (recommended)",
+    },
+    ModelPreset {
+        name: "fa",
+        aliases: &["fa", "persian"],
+        file: "fa.tzf",
+        size_label: "~34 MB",
+        min_bytes: 30_000_000,
+        notes: "Persian only",
+    },
+];
+
+fn find_preset(name: &str) -> Option<&'static ModelPreset> {
+    let key = name.trim().to_lowercase();
+    MODELS.iter().find(|m| m.aliases.iter().any(|&a| a == key))
+}
 
 fn die(msg: impl AsRef<str>) -> ! {
-    eprintln!("fa-transcribe: {}", msg.as_ref());
+    eprintln!("Error: {}", msg.as_ref());
     exit(1);
 }
 
-// ---------------------------------------------------------------------------
-// Tiny argument parser
-// ---------------------------------------------------------------------------
-
-struct Args {
-    rest: Vec<String>,
-}
-
-impl Args {
-    fn take(&mut self, name: &str) -> Option<String> {
-        let i = self.rest.iter().position(|a| a == name)?;
-        if i + 1 >= self.rest.len() {
-            die(format!("missing value for {name}"));
-        }
-        let v = self.rest.remove(i + 1);
-        self.rest.remove(i);
-        Some(v)
-    }
-    fn flag(&mut self, name: &str) -> bool {
-        match self.rest.iter().position(|a| a == name) {
-            Some(i) => {
-                self.rest.remove(i);
-                true
-            }
-            None => false,
-        }
-    }
-    fn need(&mut self, name: &str) -> String {
-        self.take(name).unwrap_or_else(|| die(format!("{name} is required")))
-    }
-    fn num<T: std::str::FromStr>(&mut self, name: &str, default: T) -> T {
-        match self.take(name) {
-            Some(v) => v.parse().unwrap_or_else(|_| die(format!("bad number for {name}: {v}"))),
-            None => default,
-        }
-    }
-    fn finish(self) {
-        if let Some(a) = self.rest.first() {
-            die(format!("unknown argument: {a}"));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Streaming WAV reader (16 kHz mono s16le)
-// ---------------------------------------------------------------------------
-
-struct Wav {
-    r: BufReader<File>,
-    /// Samples left in the data chunk (None: unknown size, read to EOF)
-    left: Option<usize>,
-    total: Option<usize>,
-}
-
-impl Wav {
-    fn open(path: &str) -> Wav {
-        let f = File::open(path).unwrap_or_else(|e| die(format!("cannot open {path}: {e}")));
-        let mut r = BufReader::with_capacity(1 << 16, f);
-        let mut hdr = [0u8; 12];
-        r.read_exact(&mut hdr).unwrap_or_else(|_| die("not a WAV file"));
-        if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
-            die("not a WAV file");
-        }
-        let (mut ch, mut rate, mut bits, mut fmt) = (0u16, 0u32, 0u16, 0u16);
-        loop {
-            let mut c = [0u8; 8];
-            r.read_exact(&mut c).unwrap_or_else(|_| die("WAV file has no data chunk"));
-            let len = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-            if &c[0..4] == b"fmt " {
-                let mut b = vec![0u8; len as usize + (len as usize & 1)];
-                r.read_exact(&mut b).unwrap_or_else(|_| die("truncated WAV header"));
-                fmt = u16::from_le_bytes([b[0], b[1]]);
-                ch = u16::from_le_bytes([b[2], b[3]]);
-                rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-                bits = u16::from_le_bytes([b[14], b[15]]);
-            } else if &c[0..4] == b"data" {
-                if !(fmt == 1 || fmt == 0xFFFE) || ch != 1 || rate != SR as u32 || bits != 16 {
-                    die(format!("need 16 kHz mono 16-bit PCM WAV (got ch={ch} rate={rate} bits={bits})"));
-                }
-                let known = len != 0 && len != u32::MAX;
-                let n = (len / 2) as usize;
-                return Wav { r, left: known.then_some(n), total: known.then_some(n) };
-            } else {
-                let skip = len as u64 + (len as u64 & 1);
-                io::copy(&mut (&mut r).take(skip), &mut io::sink()).unwrap_or_else(|_| die("truncated WAV"));
-            }
-        }
-    }
-
-    /// Fill `out` with up to `max` samples; returns false at end of audio.
-    fn read(&mut self, out: &mut Vec<f32>, max: usize) -> bool {
-        out.clear();
-        let want = self.left.map_or(max, |l| l.min(max));
-        if want == 0 {
-            return false;
-        }
-        let mut buf = vec![0u8; want * 2];
-        let mut got = 0;
-        while got < buf.len() {
-            match self.r.read(&mut buf[got..]) {
-                Ok(0) => break,
-                Ok(k) => got += k,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => die(format!("read failed: {e}")),
-            }
-        }
-        let n = got / 2;
-        if let Some(l) = self.left.as_mut() {
-            *l -= n;
-        }
-        out.extend(buf[..n * 2].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0));
-        n > 0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// JSON helpers
-// ---------------------------------------------------------------------------
-
-fn json_str(s: &str, o: &mut String) {
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-}
-
-fn fmt_clock(s: f32) -> String {
+fn fmt_clock(s: f64) -> String {
     let t = s.max(0.0).round() as u64;
     let (h, m, sec) = (t / 3600, (t % 3600) / 60, t % 60);
-    if h > 0 { format!("{h:02}:{m:02}:{sec:02}") } else { format!("{m:02}:{sec:02}") }
+    if h > 0 {
+        format!("{h:02}:{m:02}:{sec:02}")
+    } else {
+        format!("{m:02}:{sec:02}")
+    }
 }
 
 // ---------------------------------------------------------------------------
-// vad: speech segments with hysteresis (like Silero's get_speech_timestamps)
+// Platform directories
 // ---------------------------------------------------------------------------
 
-fn cmd_vad(mut a: Args) {
-    let vad_path = a.need("--vad");
-    let wav_path = a.need("--wav");
-    let thr: f32 = a.num("--threshold", 0.5);
-    let min_sil_ms: f32 = a.num("--min-silence-ms", 300.0);
-    let min_speech_ms: f32 = a.num("--min-speech-ms", 250.0);
-    a.finish();
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
-    let bytes = std::fs::read(&vad_path).unwrap_or_else(|e| die(format!("cannot read {vad_path}: {e}")));
-    let vad = Vad::from_onnx(&bytes).unwrap_or_else(|e| die(format!("VAD load failed: {e}")));
+fn data_dir() -> PathBuf {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
+            .join("fa-sub")
+    } else if cfg!(target_os = "macos") {
+        home_dir().join("Library").join("Application Support").join("fa-sub")
+    } else {
+        env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".local").join("share"))
+            .join("fa-sub")
+    }
+}
+
+fn config_dir() -> PathBuf {
+    if cfg!(windows) {
+        env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
+            .join("fa-sub")
+    } else if cfg!(target_os = "macos") {
+        home_dir().join("Library").join("Application Support").join("fa-sub")
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"))
+            .join("fa-sub")
+    }
+}
+
+fn cache_root() -> PathBuf {
+    if cfg!(windows) {
+        data_dir().join("cache")
+    } else if cfg!(target_os = "macos") {
+        home_dir().join("Library").join("Caches").join("fa-sub")
+    } else {
+        env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".cache"))
+            .join("fa-sub")
+    }
+}
+
+/// Prefer existing `./models/<file>` or `<exe_dir>/models/<file>`, else `<data_dir>/models/<file>`.
+fn resolve_model_file(data_models_dir: &Path, filename: &str, min_bytes: u64) -> PathBuf {
+    let cwd_cand = PathBuf::from("models").join(filename);
+    if cwd_cand.exists() && file_size(&cwd_cand) >= min_bytes {
+        return cwd_cand;
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let exe_cand = dir.join("models").join(filename);
+            if exe_cand.exists() && file_size(&exe_cand) >= min_bytes {
+                return exe_cand;
+            }
+        }
+    }
+    data_models_dir.join(filename)
+}
+
+fn resolve_glossary(override_path: Option<&Path>, cfg_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = override_path {
+        if !p.exists() {
+            die(format!("Glossary file not found: {}", p.display()));
+        }
+        return Some(p.to_path_buf());
+    }
+    let cwd_cand = PathBuf::from("glossary.txt");
+    if cwd_cand.exists() {
+        return Some(cwd_cand);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let exe_cand = dir.join("glossary.txt");
+            if exe_cand.exists() {
+                return Some(exe_cand);
+            }
+        }
+    }
+    let cfg_cand = cfg_dir.join("glossary.txt");
+    if cfg_cand.exists() {
+        return Some(cfg_cand);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// CLI options & help
+// ---------------------------------------------------------------------------
+
+struct Opts {
+    model: Option<String>,
+    select_model: bool,
+    lang: String,
+    output: Option<PathBuf>,
+    write_txt: bool,
+    write_vtt: bool,
+    threads: usize,
+    beam: usize,
+    max_len: usize,
+    max_lines: usize,
+    chunk_sec: u64,
+    prompt: String,
+    glossary: Option<PathBuf>,
+    no_glossary: bool,
+    use_bias: bool,
+    rtl: bool,
+    filter: bool,
+    fresh: bool,
+    keep_cache: bool,
+    videos: Vec<PathBuf>,
+}
+
+fn print_usage() {
+    println!(
+        "fa-sub {} (TinyASR v{}) — Local Persian & Persian-English subtitle generator
+
+Usage:
+  fa-sub [options] <video-or-audio-file> [more-files...]
+  fa-sub --select-model                 Pick/download default model and exit
+
+On first run, models (~29 MB) and FFmpeg (if not installed) are downloaded
+automatically and cached for future runs.
+
+Options:
+  -m, --model <name|path>  Use model for this run:
+                             en-fa  (~29 MB, Persian + English, recommended)
+                             fa     (~34 MB, Persian only)
+                           or path to a local .tzf model file
+      --select-model       Show the model menu again and save a new default
+  -l, --lang <code>        Spoken language code (default: fa; en-fa also accepts en)
+  -o, --output <file.srt>  Output SRT path (single-file mode only; default: <input>.srt)
+      --txt                Also write plain-text transcript (<output>.txt)
+      --vtt                Also write WebVTT subtitles (<output>.vtt)
+  -t, --threads <N>        CPU threads (default: auto-detected)
+  -bs, --beam-size <N>     Beam width (default: 4; 1 = greedy, fastest)
+      --max-len <N>        Max characters per subtitle line (default: 42)
+      --max-lines <1|2>    Max lines per subtitle cue (default: 1, ideal for reels)
+      --chunk-sec <N>      Target chunk length in seconds for resume (default: 180; 0 = off)
+      --prompt \"<text>\"    Domain words/names to bias recognition toward
+      --glossary <file>    Custom glossary file (default: ./glossary.txt if present)
+      --no-glossary        Disable glossary replacements and glossary biasing
+      --no-bias            Don't bias recognition toward glossary terms
+      --rtl                Prepend Unicode RLM (\\u200F) to Persian lines
+      --filter             Enable ffmpeg highpass/lowpass filter for noisy recordings
+      --fresh              Ignore saved progress cache and start over
+      --keep-cache         Keep intermediate cache files after completion
+  -V, --version            Show version
+  -h, --help               Show this help message",
+        env!("CARGO_PKG_VERSION"),
+        tinyasr::version()
+    );
+}
+
+fn parse_args() -> Opts {
+    let mut o = Opts {
+        model: None,
+        select_model: false,
+        lang: "fa".into(),
+        output: None,
+        write_txt: false,
+        write_vtt: false,
+        threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+        beam: tinyasr::DEFAULT_BEAM,
+        max_len: 42,
+        max_lines: 1,
+        chunk_sec: 180,
+        prompt: String::new(),
+        glossary: None,
+        no_glossary: false,
+        use_bias: true,
+        rtl: false,
+        filter: false,
+        fresh: false,
+        keep_cache: false,
+        videos: Vec::new(),
+    };
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0;
+    let next_val = |args: &[String], i: &mut usize, flag: &str| -> String {
+        if *i + 1 >= args.len() {
+            die(format!("Missing value for {flag}"));
+        }
+        *i += 1;
+        args[*i].clone()
+    };
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-m" | "--model" => o.model = Some(next_val(&args, &mut i, a)),
+            "--select-model" | "--models" => o.select_model = true,
+            "-l" | "--lang" => o.lang = next_val(&args, &mut i, a),
+            "-o" | "--output" => o.output = Some(PathBuf::from(next_val(&args, &mut i, a))),
+            "--txt" => o.write_txt = true,
+            "--vtt" => o.write_vtt = true,
+            "-t" | "--threads" => {
+                let v = next_val(&args, &mut i, a);
+                o.threads = v.parse().unwrap_or_else(|_| die(format!("Bad number for {a}: {v}")));
+            }
+            "-bs" | "--beam-size" => {
+                let v = next_val(&args, &mut i, a);
+                o.beam = v.parse().unwrap_or_else(|_| die(format!("Bad number for {a}: {v}")));
+            }
+            "--max-len" => {
+                let v = next_val(&args, &mut i, a);
+                o.max_len = v.parse().unwrap_or_else(|_| die(format!("Bad number for {a}: {v}")));
+            }
+            "--max-lines" => {
+                let v = next_val(&args, &mut i, a);
+                o.max_lines = v.parse().unwrap_or_else(|_| die(format!("Bad number for {a}: {v}")));
+            }
+            "--chunk-sec" => {
+                let v = next_val(&args, &mut i, a);
+                o.chunk_sec = v.parse().unwrap_or_else(|_| die(format!("Bad number for {a}: {v}")));
+            }
+            "--prompt" => o.prompt = next_val(&args, &mut i, a),
+            "--glossary" => o.glossary = Some(PathBuf::from(next_val(&args, &mut i, a))),
+            "--no-glossary" => {
+                o.no_glossary = true;
+                o.use_bias = false;
+            }
+            "--no-bias" => o.use_bias = false,
+            "--rtl" => o.rtl = true,
+            "--filter" => o.filter = true,
+            "--no-filter" => o.filter = false,
+            "--fresh" => o.fresh = true,
+            "--keep-cache" => o.keep_cache = true,
+            "--no-vad" => eprintln!("Note: --no-vad is ignored (TinyASR always uses built-in Silero VAD)."),
+            "-V" | "--version" => {
+                println!("fa-sub {} (TinyASR v{})", env!("CARGO_PKG_VERSION"), tinyasr::version());
+                exit(0);
+            }
+            "-h" | "--help" => {
+                print_usage();
+                exit(0);
+            }
+            "--" => {
+                for rest in &args[i + 1..] {
+                    o.videos.push(PathBuf::from(rest));
+                }
+                break;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("Unknown option: {s}");
+                print_usage();
+                exit(1);
+            }
+            _ => o.videos.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+
+    if o.videos.is_empty() && !o.select_model {
+        print_usage();
+        exit(1);
+    }
+    if o.videos.len() > 1 && o.output.is_some() {
+        die("-o/--output can only be used with a single input file.");
+    }
+    for v in &o.videos {
+        if !v.exists() {
+            die(format!("File not found: {}", v.display()));
+        }
+    }
+    o
+}
+
+// ---------------------------------------------------------------------------
+// Interactive model menu
+// ---------------------------------------------------------------------------
+
+fn choose_model_interactive(
+    data_models_dir: &Path,
+    choice_file: &Path,
+    saved: Option<&str>,
+) -> &'static ModelPreset {
+    let current = saved.unwrap_or("en-fa");
+    let mut default_num = 1usize;
+
+    eprintln!("\nSelect the TinyASR model to use (downloaded once, then reused):\n");
+    eprintln!("  {:<3} {:<9} {:<9} {:<12} {}", "#", "Preset", "Size", "Status", "Notes");
+    for (idx, m) in MODELS.iter().enumerate() {
+        let p = resolve_model_file(data_models_dir, m.file, m.min_bytes);
+        let status = if p.exists() && file_size(&p) >= m.min_bytes { "downloaded" } else { "-" };
+        let mark = if m.name == current {
+            default_num = idx + 1;
+            "*"
+        } else {
+            " "
+        };
+        eprintln!(
+            "{mark} {:<3} {:<9} {:<9} {:<12} {}",
+            format!("{})", idx + 1),
+            m.name,
+            m.size_label,
+            status,
+            m.notes
+        );
+    }
+    eprintln!("\n  Tip: run with --select-model to change this later, or -m <preset> for a single run.");
+
+    let chosen = loop {
+        eprint!("  Your choice [1-{}] (Enter = {default_num}): ", MODELS.len());
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_err() {
+            break &MODELS[default_num - 1];
+        }
+        let ans = line.trim();
+        let ans = if ans.is_empty() {
+            break &MODELS[default_num - 1];
+        } else {
+            ans
+        };
+        if let Ok(num) = ans.parse::<usize>() {
+            if num >= 1 && num <= MODELS.len() {
+                break &MODELS[num - 1];
+            }
+        }
+        if let Some(m) = find_preset(ans) {
+            break m;
+        }
+        eprintln!("  Invalid choice: {ans}");
+    };
+
+    if let Some(parent) = choice_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(choice_file, format!("{}\n", chosen.name));
+    eprintln!("  Saved default model: {} ({})\n", chosen.name, choice_file.display());
+    chosen
+}
+
+// ---------------------------------------------------------------------------
+// VAD & chunk cache helpers
+// ---------------------------------------------------------------------------
+
+fn detect_speech_segments(vad_path: &Path, wav_path: &Path) -> Result<Vec<(f64, f64)>, String> {
+    let bytes = fs::read(vad_path).map_err(|e| format!("cannot read VAD: {e}"))?;
+    let vad = Vad::from_onnx(&bytes).map_err(|e| format!("VAD load failed: {e}"))?;
     let mut st = VadState::new();
-    let mut wav = Wav::open(&wav_path);
+    let mut wav = Wav::open(wav_path)?;
 
+    let thr = 0.5f32;
     let off_thr = (thr - 0.15).max(0.01);
-    let win_s = VAD_CHUNK as f32 / SR as f32;
-    let mut segs: Vec<(f32, f32)> = Vec::new();
+    let min_sil_ms = 300.0f64;
+    let min_speech_ms = 250.0f64;
+    let win_s = VAD_CHUNK as f64 / SAMPLE_RATE as f64;
+
+    let mut segs = Vec::new();
     let mut in_speech = false;
-    let (mut seg_start, mut sil_start) = (0.0f32, None::<f32>);
+    let mut seg_start = 0.0f64;
+    let mut sil_start: Option<f64> = None;
     let mut pos = 0usize;
     let mut buf = Vec::new();
     let mut win = vec![0.0f32; VAD_CHUNK];
 
-    while wav.read(&mut buf, SR * 10) {
+    while wav.read(&mut buf, SAMPLE_RATE * 10)? {
         for piece in buf.chunks(VAD_CHUNK) {
             win[..piece.len()].copy_from_slice(piece);
             win[piece.len()..].fill(0.0);
             let p = vad.chunk(&mut st, &win);
-            let t = pos as f32 / SR as f32;
+            let t = pos as f64 / SAMPLE_RATE as f64;
             pos += piece.len();
             if !in_speech {
                 if p >= thr {
@@ -217,150 +474,454 @@ fn cmd_vad(mut a: Args) {
         }
     }
     if in_speech {
-        segs.push((seg_start, pos as f32 / SR as f32));
+        segs.push((seg_start, pos as f64 / SAMPLE_RATE as f64));
     }
-
-    let mut o = String::from("[");
-    let mut first = true;
-    for (s, e) in segs.into_iter().filter(|(s, e)| (e - s) * 1000.0 >= min_speech_ms) {
-        if !first {
-            o.push(',');
-        }
-        first = false;
-        o.push_str(&format!("[{s:.3},{e:.3}]"));
-    }
-    o.push_str("]\n");
-    io::stdout().write_all(o.as_bytes()).unwrap_or_else(|e| die(format!("write failed: {e}")));
+    Ok(segs
+        .into_iter()
+        .filter(|(s, e)| (e - s) * 1000.0 >= min_speech_ms)
+        .collect())
 }
 
-// ---------------------------------------------------------------------------
-// asr: word-timed transcription
-// ---------------------------------------------------------------------------
+fn save_chunks(chunks: &[Chunk], path: &Path) -> Result<(), String> {
+    let mut s = String::new();
+    for ch in chunks {
+        s.push_str(&format!("{}\t{:.3}\t{:.3}\n", ch.index, ch.start, ch.end));
+    }
+    fs::write(path, s).map_err(|e| format!("cannot save chunks: {e}"))
+}
 
-fn cmd_asr(mut a: Args) {
-    let model_path = a.need("--model");
-    let vad_path = a.need("--vad");
-    let wav_path = a.need("--wav");
-    let lang = a.take("--lang").unwrap_or_else(|| "fa".into());
-    let threads: usize = a.num("--threads", std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let beam: usize = a.num("--beam", tinyasr::DEFAULT_BEAM);
-    let prompt = a.take("--prompt").unwrap_or_default();
-    let context_file = a.take("--context-file");
-    let score: f32 = a.num("--score", 0.0);
-    let progress = a.flag("--progress") && io::stderr().is_terminal();
-    a.finish();
+fn load_chunks(path: &Path) -> Option<Vec<Chunk>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut it = line.split('\t');
+        let index: usize = it.next()?.parse().ok()?;
+        let start: f64 = it.next()?.parse().ok()?;
+        let end: f64 = it.next()?.parse().ok()?;
+        out.push(Chunk { index, start, end });
+    }
+    (!out.is_empty()).then_some(out)
+}
 
-    let mut m = Models::load_file(&model_path, &vad_path).unwrap_or_else(|e| die(format!("model load failed: {e}")));
-    m.set_threads(threads.max(1));
-    let mut t = Transcription::new(&m, &lang, beam.max(1)).unwrap_or_else(|e| die(e));
+fn save_words(words: &[TimedWord], path: &Path) -> Result<(), String> {
+    let mut s = String::new();
+    for w in words {
+        let clean = w.text.replace('\t', " ").replace('\n', " ").replace('\r', "");
+        s.push_str(&format!("{:.3}\t{:.3}\t{}\t{}\n", w.start, w.end, u8::from(w.join), clean));
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, s).map_err(|e| format!("cannot save chunk words: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("cannot finalize chunk words: {e}"))
+}
 
-    // Context biasing: --prompt (highest weight) + glossary/domain terms (lower weight)
-    let ctx_text = match &context_file {
-        Some(p) => std::fs::read_to_string(p).unwrap_or_else(|e| die(format!("cannot read {p}: {e}"))),
-        None => String::new(),
-    };
+fn load_words(path: &Path) -> Option<Vec<TimedWord>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut it = line.splitn(4, '\t');
+        let start: f64 = it.next()?.parse().ok()?;
+        let end: f64 = it.next()?.parse().ok()?;
+        let join = it.next()? == "1";
+        let text = it.next()?.to_string();
+        out.push(TimedWord { text, start, end, join });
+    }
+    Some(out)
+}
+
+fn transcribe_range(
+    models: &Models,
+    wav_path: &Path,
+    start_s: f64,
+    end_s: f64,
+    lang: &str,
+    beam: usize,
+    prompt: &str,
+    gloss_ctx: &str,
+    show_progress: bool,
+) -> Result<Vec<TimedWord>, String> {
+    let mut t = Transcription::new(models, lang, beam.max(1))?;
     let mut sources: Vec<(&str, f32)> = Vec::new();
     if !prompt.trim().is_empty() {
-        sources.push((prompt.as_str(), 2.0));
+        sources.push((prompt, 2.0));
     }
-    if !ctx_text.trim().is_empty() {
-        sources.push((ctx_text.as_str(), 1.0));
+    if !gloss_ctx.trim().is_empty() {
+        sources.push((gloss_ctx, 1.0));
     }
     if !sources.is_empty() {
-        t.set_context(&sources, score);
+        t.set_context(&sources, 0.0);
     }
 
-    let mut wav = Wav::open(&wav_path);
-    let total_s = wav.total.map(|n| n as f32 / SR as f32);
-    let out = io::stdout();
-    let mut out = io::BufWriter::new(out.lock());
-    let mut first = true;
+    let mut wav = Wav::open(wav_path)?;
+    wav.seek_range(start_s, end_s)?;
+    let chunk_dur = (end_s - start_s).max(0.001);
+
     let started = Instant::now();
     let mut last_report = Instant::now();
+    let mut words = Vec::new();
+    let mut buf = Vec::new();
 
-    let mut emit = |ws: Vec<tinyasr::Word>, out: &mut io::BufWriter<io::StdoutLock>| {
-        let mut o = String::new();
-        for w in ws {
-            if !first {
-                o.push(',');
-            }
-            first = false;
-            o.push_str("\n{\"text\":");
-            json_str(&w.text, &mut o);
-            o.push_str(&format!(",\"start\":{:.3},\"end\":{:.3}", w.start, w.end));
-            if w.join {
-                o.push_str(",\"join\":true");
-            }
-            o.push('}');
-        }
-        out.write_all(o.as_bytes()).unwrap_or_else(|e| die(format!("write failed: {e}")));
-    };
-    let report = |t: &Transcription, force: bool, last: &mut Instant| {
-        if !progress || (!force && last.elapsed().as_millis() < 500) {
+    let report = |t: &Transcription, last: &mut Instant| {
+        if !show_progress || last.elapsed().as_millis() < 400 {
             return;
         }
         *last = Instant::now();
-        let pos = t.position();
-        let speed = pos / started.elapsed().as_secs_f32().max(0.001);
-        match total_s {
-            Some(tot) if tot > 0.0 => eprint!(
-                "\r        {:3.0}%  {} / {}  ({:.0}x realtime)   ",
-                (pos / tot * 100.0).min(100.0),
-                fmt_clock(pos),
-                fmt_clock(tot),
-                speed
-            ),
-            _ => eprint!("\r        {}  ({:.0}x realtime)   ", fmt_clock(pos), speed),
-        }
+        let pos = t.position() as f64;
+        let speed = pos / started.elapsed().as_secs_f64().max(0.001);
+        eprint!(
+            "\r        {:3.0}%  {} / {}  ({:.0}x realtime)   ",
+            (pos / chunk_dur * 100.0).min(100.0),
+            fmt_clock(pos),
+            fmt_clock(chunk_dur),
+            speed
+        );
+        let _ = io::stderr().flush();
     };
 
-    out.write_all(b"[").unwrap();
-    let mut buf = Vec::new();
-    while wav.read(&mut buf, SR) {
+    while wav.read(&mut buf, SAMPLE_RATE)? {
         t.push(&buf);
         while let Some(ws) = t.next() {
-            emit(ws, &mut out);
-            report(&t, false, &mut last_report);
+            for w in ws {
+                words.push(TimedWord {
+                    text: w.text,
+                    start: w.start as f64,
+                    end: w.end as f64,
+                    join: w.join,
+                });
+            }
+            report(&t, &mut last_report);
         }
     }
     t.finish();
     while let Some(ws) = t.next() {
-        emit(ws, &mut out);
-        report(&t, false, &mut last_report);
+        for w in ws {
+            words.push(TimedWord {
+                text: w.text,
+                start: w.start as f64,
+                end: w.end as f64,
+                join: w.join,
+            });
+        }
     }
-    out.write_all(b"\n]\n").unwrap();
-    out.flush().unwrap_or_else(|e| die(format!("write failed: {e}")));
-    if progress {
-        eprint!("\r{:60}\r", "");
+    if show_progress {
+        eprint!("\r{:64}\r", "");
+        let _ = io::stderr().flush();
     }
+    Ok(words)
 }
 
-fn main() {
-    let mut argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" {
-        eprintln!(
-            "usage:\n  fa-transcribe vad --vad silero_vad.onnx --wav audio.wav [--threshold 0.5] [--min-silence-ms 300] [--min-speech-ms 250]\n  \
-             fa-transcribe asr --model fa.tzf --vad silero_vad.onnx --wav audio.wav [--lang fa] [--threads N] [--beam N]\n                    \
-             [--prompt TEXT] [--context-file FILE] [--score X] [--progress]\n  \
-             fa-transcribe langs --model fa.tzf --vad silero_vad.onnx\n\n(TinyASR library version {})",
-            tinyasr::version()
-        );
-        exit(if argv.is_empty() { 1 } else { 0 });
-    }
-    let cmd = argv.remove(0);
-    let a = Args { rest: argv };
-    match cmd.as_str() {
-        "vad" => cmd_vad(a),
-        "asr" => cmd_asr(a),
-        "langs" => {
-            let mut a = a;
-            let model = a.need("--model");
-            let vad = a.need("--vad");
-            a.finish();
-            let m = Models::load_file(&model, &vad).unwrap_or_else(|e| die(format!("model load failed: {e}")));
-            println!("{}", m.langs().join(" "));
+fn cache_key_for(
+    abs_video: &Path,
+    model_path: &Path,
+    opts: &Opts,
+    glossary_path: Option<&Path>,
+) -> String {
+    let mut h = DefaultHasher::new();
+    TINYASR_REV.hash(&mut h);
+    abs_video.hash(&mut h);
+    if let Ok(m) = fs::metadata(abs_video) {
+        m.len().hash(&mut h);
+        if let Ok(mt) = m.modified() {
+            if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                d.as_secs().hash(&mut h);
+            }
         }
-        "--version" => println!("{}", tinyasr::version()),
-        _ => die(format!("unknown command: {cmd} (use vad, asr or langs)")),
+    }
+    model_path.file_name().hash(&mut h);
+    opts.lang.hash(&mut h);
+    opts.beam.hash(&mut h);
+    opts.filter.hash(&mut h);
+    opts.chunk_sec.hash(&mut h);
+    opts.prompt.hash(&mut h);
+    if !opts.no_glossary && opts.use_bias {
+        if let Some(gp) = glossary_path {
+            if let Ok(m) = fs::metadata(gp) {
+                m.len().hash(&mut h);
+                if let Ok(mt) = m.modified() {
+                    if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                        d.as_secs().hash(&mut h);
+                    }
+                }
+            }
+        }
+    }
+    format!("{:016x}", h.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let opts = parse_args();
+    let ddir = data_dir();
+    let cdir = config_dir();
+    let data_models_dir = ddir.join("models");
+    let choice_file = cdir.join("tinyasr-model");
+
+    let saved_preset = fs::read_to_string(&choice_file)
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .filter(|s| find_preset(s).is_some());
+
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+
+    // Priority: --select-model > -m > $FA_SUB_MODEL > saved > interactive menu > en-fa
+    let model_spec = if opts.select_model {
+        if !interactive {
+            die("--select-model needs an interactive terminal (or use -m <preset>).");
+        }
+        choose_model_interactive(&data_models_dir, &choice_file, saved_preset.as_deref())
+            .name
+            .to_string()
+    } else if let Some(ref m) = opts.model {
+        m.clone()
+    } else if let Ok(env_m) = env::var("FA_SUB_MODEL") {
+        if !env_m.trim().is_empty() {
+            env_m
+        } else {
+            saved_preset.unwrap_or_else(|| "en-fa".into())
+        }
+    } else if let Some(ref saved) = saved_preset {
+        saved.clone()
+    } else if interactive {
+        choose_model_interactive(&data_models_dir, &choice_file, None)
+            .name
+            .to_string()
+    } else {
+        "en-fa".into()
+    };
+
+    let (model_path, model_label) = if let Some(preset) = find_preset(&model_spec) {
+        let p = resolve_model_file(&data_models_dir, preset.file, preset.min_bytes);
+        let url = format!("{RAW_BASE}/{}.gz", preset.file);
+        let label = format!("{} ({})", preset.name, preset.size_label);
+        if let Err(e) = download_gz_atomic(&url, &p, preset.min_bytes, &format!("TinyASR model {label}")) {
+            die(e);
+        }
+        (p, label)
+    } else {
+        let p = PathBuf::from(&model_spec);
+        if !p.exists() {
+            die(format!(
+                "Unknown model preset or missing file: {model_spec}\nValid presets: en-fa, fa (or path to a .tzf file)"
+            ));
+        }
+        let label = p.file_name().and_then(|s| s.to_str()).unwrap_or("custom").to_string();
+        (p, label)
+    };
+
+    if opts.videos.is_empty() {
+        println!("Model ready: {model_label} -> {}", model_path.display());
+        return;
+    }
+
+    // Ensure Silero VAD & FFmpeg exist (auto-downloaded on first run)
+    let vad_path = resolve_model_file(&data_models_dir, "silero_vad.onnx", 1_500_000);
+    if let Err(e) = download_gz_atomic(
+        &format!("{RAW_BASE}/silero_vad.onnx.gz"),
+        &vad_path,
+        1_500_000,
+        "Silero VAD (~2 MB)",
+    ) {
+        die(e);
+    }
+
+    let ffmpeg_bin = ensure_ffmpeg(&ddir).unwrap_or_else(|e| die(e));
+
+    // Load TinyASR models once for all input files
+    let mut models = Models::load_file(&model_path, &vad_path)
+        .unwrap_or_else(|e| die(format!("Failed to load TinyASR model: {e}")));
+    models.set_threads(opts.threads.max(1));
+
+    // Glossary
+    let glossary_path = if opts.no_glossary {
+        None
+    } else {
+        resolve_glossary(opts.glossary.as_deref(), &cdir)
+    };
+    let glossary_rules = glossary_path
+        .as_deref()
+        .map(load_glossary)
+        .unwrap_or_default();
+    let gloss_ctx = if opts.use_bias {
+        glossary_path
+            .as_deref()
+            .map(glossary_targets)
+            .unwrap_or_default()
+            .join("\n")
+    } else {
+        String::new()
+    };
+
+    let show_progress = io::stderr().is_terminal();
+    let total_files = opts.videos.len();
+
+    for (file_idx, video) in opts.videos.iter().enumerate() {
+        if total_files > 1 {
+            println!(
+                "\n=== [{}/{}] {} ===",
+                file_idx + 1,
+                total_files,
+                video.file_name().and_then(|s| s.to_str()).unwrap_or("")
+            );
+        }
+
+        let abs_video = fs::canonicalize(video).unwrap_or_else(|_| video.clone());
+        let out_srt = opts
+            .output
+            .clone()
+            .unwrap_or_else(|| video.with_extension("srt"));
+        let out_base = if out_srt.extension().and_then(|s| s.to_str()) == Some("srt") {
+            out_srt.with_extension("")
+        } else {
+            out_srt.clone()
+        };
+
+        let key = cache_key_for(&abs_video, &model_path, &opts, glossary_path.as_deref());
+        let cache_dir = cache_root().join(&key);
+        let chunks_dir = cache_dir.join("chunks");
+        if opts.fresh && cache_dir.exists() {
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+        fs::create_dir_all(&chunks_dir).unwrap_or_else(|e| die(format!("cannot create cache dir: {e}")));
+
+        // Step 1: Extract 16kHz mono PCM WAV via FFmpeg
+        let wav_path = cache_dir.join("audio.wav");
+        if !wav_path.exists() {
+            println!("[1/3] Extracting audio...");
+            let tmp_wav = cache_dir.join("audio.tmp.wav");
+            let mut cmd = Command::new(&ffmpeg_bin);
+            cmd.args(["-y", "-v", "error", "-i"]).arg(&abs_video);
+            if opts.filter {
+                cmd.args(["-af", "highpass=f=80,lowpass=f=7600"]);
+            }
+            cmd.args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"]).arg(&tmp_wav);
+            let st = cmd.status().unwrap_or_else(|e| die(format!("failed to run ffmpeg: {e}")));
+            if !st.success() {
+                let _ = fs::remove_file(&tmp_wav);
+                die("ffmpeg failed to extract audio from input file.");
+            }
+            fs::rename(&tmp_wav, &wav_path).unwrap_or_else(|e| die(e.to_string()));
+        } else {
+            println!("[1/3] Reusing cached audio from previous run.");
+        }
+
+        let duration = Wav::open(&wav_path)
+            .unwrap_or_else(|e| die(e))
+            .duration_s();
+        println!(
+            "      File: {} ({}) | Model: {} | Threads: {}",
+            video.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            fmt_clock(duration),
+            model_label,
+            opts.threads
+        );
+
+        // Step 2: Plan chunks & transcribe with per-chunk resume
+        let chunks_file = cache_dir.join("chunks.tsv");
+        let chunks = load_chunks(&chunks_file).unwrap_or_else(|| {
+            let list = if opts.chunk_sec > 0 {
+                let segs = detect_speech_segments(&vad_path, &wav_path).unwrap_or_default();
+                let target = opts.chunk_sec as f64;
+                let max_s = target + (target / 3.0).ceil();
+                plan_chunks(&segs, duration, target, max_s)
+            } else {
+                vec![Chunk { index: 0, start: 0.0, end: duration }]
+            };
+            let _ = save_chunks(&list, &chunks_file);
+            list
+        });
+
+        let total_chunks = chunks.len();
+        println!(
+            "[2/3] Transcribing in {total_chunks} chunk(s) with TinyASR (lang: {}, beam: {})...",
+            opts.lang, opts.beam
+        );
+
+        let wall_start = Instant::now();
+        let mut done_now = 0usize;
+        let max_chars = opts.max_len * opts.max_lines.max(1);
+        let mut raw_cues: Vec<Cue> = Vec::new();
+
+        for ch in &chunks {
+            let label = ch.index + 1;
+            let chunk_file = chunks_dir.join(format!("chunk_{:04}.tsv", ch.index));
+            let words = if let Some(cached) = load_words(&chunk_file) {
+                println!(
+                    "      [{label}/{total_chunks}] {} -> {} (cached)",
+                    fmt_clock(ch.start),
+                    fmt_clock(ch.end)
+                );
+                cached
+            } else {
+                println!(
+                    "      [{label}/{total_chunks}] {} -> {} ...",
+                    fmt_clock(ch.start),
+                    fmt_clock(ch.end)
+                );
+                let ws = transcribe_range(
+                    &models,
+                    &wav_path,
+                    ch.start,
+                    ch.end,
+                    &opts.lang,
+                    opts.beam,
+                    &opts.prompt,
+                    &gloss_ctx,
+                    show_progress,
+                )
+                .unwrap_or_else(|e| die(format!("TinyASR failed on chunk {label}: {e}")));
+                save_words(&ws, &chunk_file).unwrap_or_else(|e| die(e));
+                done_now += 1;
+                let remaining = total_chunks - label;
+                if remaining > 0 && done_now > 0 {
+                    let avg = wall_start.elapsed().as_secs_f64() / done_now as f64;
+                    let eta = avg * remaining as f64;
+                    println!("      -> done in {:.0}s/chunk (ETA ~{})", avg, fmt_clock(eta));
+                }
+                ws
+            };
+
+            let max_end_ms = (ch.end * 1000.0).round() as i64 + 500;
+            for mut cue in words_to_cues(&words, ch.start, max_chars, 0.8, 7.0) {
+                cue.end_ms = cue.end_ms.min(max_end_ms);
+                raw_cues.push(cue);
+            }
+        }
+
+        // Step 3: Clean Persian script, wrap, repair timestamps & write outputs
+        println!("[3/3] Building & formatting Persian subtitles...");
+        let final_cues = merge_and_clean(
+            &raw_cues,
+            opts.max_len,
+            opts.max_lines,
+            opts.rtl,
+            &glossary_rules,
+        );
+
+        write_srt(&final_cues, &out_srt).unwrap_or_else(|e| die(e));
+        let mut written = vec![out_srt.display().to_string()];
+        if opts.write_vtt {
+            let p = out_base.with_extension("vtt");
+            write_vtt(&final_cues, &p).unwrap_or_else(|e| die(e));
+            written.push(p.display().to_string());
+        }
+        if opts.write_txt {
+            let p = out_base.with_extension("txt");
+            write_txt(&final_cues, &p).unwrap_or_else(|e| die(e));
+            written.push(p.display().to_string());
+        }
+
+        let extra = if glossary_rules.is_empty() {
+            String::new()
+        } else {
+            format!(" (glossary: {} rules)", glossary_rules.len())
+        };
+        println!("Wrote {} cues to {}{extra}", final_cues.len(), written.join(", "));
+
+        if !opts.keep_cache {
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+        println!("Done: {}", out_srt.display());
     }
 }

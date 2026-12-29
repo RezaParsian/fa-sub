@@ -2,40 +2,28 @@ name: CI
 
 on:
   push:
-    branches: [main, tinyasr]
+    branches: [main]
   pull_request:
 
 jobs:
-  test-helper-and-scripts:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Syntax check scripts
-        run: |
-          bash -n fa-sub.sh
-          python3 -m py_compile fa_sub_helper.py
-      - name: Run helper unit tests
-        run: python3 -m unittest discover -s tests -v
-
-  build-engine:
+  test-and-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch pinned TinyASR source (sparse)
         run: |
-          REV=$(grep -m1 '^TINYASR_REV=' fa-sub.sh | cut -d'"' -f2)
+          REV=$(grep -m1 'TINYASR_REV' engine/src/main.rs | cut -d'"' -f2)
           mkdir -p tinyasr
           git -C tinyasr init -q
           git -C tinyasr remote add origin https://github.com/dkaraush/tinyasr
           git -C tinyasr sparse-checkout set src include
           git -C tinyasr fetch -q --depth 1 --filter=blob:none origin "$REV"
           git -C tinyasr -c advice.detachedHead=false checkout -q --force FETCH_HEAD
-      - name: Build and smoke-test fa-transcribe
+      - name: Run unit tests
+        run: cargo test --manifest-path engine/Cargo.toml
+      - name: Build release binary and smoke-test
         run: |
           cargo build --release --manifest-path engine/Cargo.toml
-          ./engine/target/release/fa-transcribe --version
-          ./engine/target/release/fa-transcribe --help
+          ./engine/target/release/fa-sub --version
+          ./engine/target/release/fa-sub --help

@@ -1,17 +1,19 @@
 [package]
-name = "fa-transcribe"
-version = "0.1.0"
+name = "fa-sub"
+version = "1.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "TinyASR command-line engine for whisper-fa-kit: speech segments (Silero VAD) and word-timed transcription as JSON"
+description = "Standalone local Persian & Persian-English subtitle (SRT/VTT/TXT) generator powered by TinyASR + Silero VAD"
 publish = false
 
 [dependencies]
-# Sparse checkout made by fa-sub.sh / fa-sub.ps1 (only src/ + include/ of github.com/dkaraush/tinyasr)
+# Sparse checkout of src/ + include/ from github.com/dkaraush/tinyasr
 tinyasr = { path = "../tinyasr" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+strip = true
