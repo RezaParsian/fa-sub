@@ -1,0 +1,75 @@
+name: Release prebuilt binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: fa-transcribe-linux-x86_64
+            bin: fa-transcribe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: fa-transcribe-macos-arm64
+            bin: fa-transcribe
+          - os: macos-13
+            target: x86_64-apple-darwin
+            asset: fa-transcribe-macos-x86_64
+            bin: fa-transcribe
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: fa-transcribe-windows-x86_64.exe
+            bin: fa-transcribe.exe
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Fetch pinned TinyASR source (sparse)
+        shell: bash
+        run: |
+          REV=$(grep -m1 '^TINYASR_REV=' fa-sub.sh | cut -d'"' -f2)
+          mkdir -p tinyasr
+          git -C tinyasr init -q
+          git -C tinyasr remote add origin https://github.com/dkaraush/tinyasr
+          git -C tinyasr sparse-checkout set src include
+          git -C tinyasr fetch -q --depth 1 --filter=blob:none origin "$REV"
+          git -C tinyasr -c advice.detachedHead=false checkout -q --force FETCH_HEAD
+      - name: Build release binary
+        shell: bash
+        run: |
+          cargo build --release --target ${{ matrix.target }} --manifest-path engine/Cargo.toml
+          mkdir -p dist
+          cp "engine/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
